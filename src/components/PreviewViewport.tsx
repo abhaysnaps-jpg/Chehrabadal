@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Sparkles,
   Upload,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -42,12 +43,16 @@ interface PreviewViewportProps {
   maskHasEdits: boolean;
   showAlignmentAssistant: boolean;
   alignmentMetrics: AlignmentMetrics | null;
+  extractedFacesCount: number;
+  isScanningFaces: boolean;
+  scanProgress: { scanned: number; total: number } | null;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   overlayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   onChangeViewMode: (mode: ViewMode) => void;
   onChangeSplitRatio: (ratio: number) => void;
   onChangeMaskBrush: (next: MaskBrushSettings) => void;
   onToggleAlignmentAssistant: () => void;
+  onOpenReplacementPicker: () => void;
   onSnapAlign: () => void;
   onBrushStroke: (normX: number, normY: number, displayWidth: number) => void;
   onResetMask: () => void;
@@ -87,12 +92,16 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   maskHasEdits,
   showAlignmentAssistant,
   alignmentMetrics,
+  extractedFacesCount,
+  isScanningFaces,
+  scanProgress,
   canvasRef,
   overlayCanvasRef,
   onChangeViewMode,
   onChangeSplitRatio,
   onChangeMaskBrush,
   onToggleAlignmentAssistant,
+  onOpenReplacementPicker,
   onSnapAlign,
   onBrushStroke,
   onResetMask,
@@ -108,12 +117,46 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   onStartLiveCamera,
   onLoadSampleClip,
 }) => {
+  const stageContainerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const emptyUploadRef = useRef<HTMLInputElement>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [isBrushing, setIsBrushing] = useState(false);
   const [brushCursor, setBrushCursor] = useState<{ x: number; y: number } | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [containerBox, setContainerBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  React.useEffect(() => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      const style = window.getComputedStyle(el);
+      const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+      const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      setContainerBox({
+        w: Math.max(0, el.clientWidth - padX),
+        h: Math.max(0, el.clientHeight - padY),
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [videoInfo]);
+
+  const fittedStageSize = React.useMemo(() => {
+    if (!videoInfo || containerBox.w <= 0 || containerBox.h <= 0) return null;
+    const mediaAspect = Math.max(1, videoInfo.width) / Math.max(1, videoInfo.height);
+    const boxAspect = containerBox.w / containerBox.h;
+    if (mediaAspect >= boxAspect) {
+      const w = Math.floor(containerBox.w);
+      const h = Math.max(1, Math.floor(w / mediaAspect));
+      return { width: w, height: h };
+    }
+    const h = Math.floor(containerBox.h);
+    const w = Math.max(1, Math.floor(h * mediaAspect));
+    return { width: w, height: h };
+  }, [videoInfo, containerBox]);
 
   const updateSplitFromPointer = (clientX: number) => {
     const el = stageRef.current;
@@ -165,6 +208,23 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
               </button>
             ))}
           </div>
+
+          {/* Extracted Faces Picker Button */}
+          {videoInfo && !videoInfo.isLiveCamera && (extractedFacesCount > 0 || isScanningFaces) && (
+            <button
+              type="button"
+              disabled={isScanningFaces}
+              onClick={onOpenReplacementPicker}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded text-[11px] font-medium border bg-[#151820] border-blue-500/45 text-blue-200 hover:bg-blue-600/20 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <Users className="w-3 h-3" />
+              <span>
+                {isScanningFaces
+                  ? `Scanning ${scanProgress ? `${scanProgress.scanned}/${scanProgress.total}` : '...'}`
+                  : `Faces (${extractedFacesCount})`}
+              </span>
+            </button>
+          )}
 
           {/* Alignment Assistant Overlay Toggle */}
           <button
@@ -309,7 +369,10 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
       </div>
 
       {/* Main Cinema Stage */}
-      <div className="flex-1 min-h-[260px] sm:min-h-[340px] lg:min-h-0 relative flex items-center justify-center p-2.5 sm:p-4 overflow-hidden select-none">
+      <div
+        ref={stageContainerRef}
+        className="flex-1 min-h-[260px] sm:min-h-[340px] lg:min-h-0 relative flex items-center justify-center p-2.5 sm:p-4 overflow-hidden select-none"
+      >
         {!videoInfo ? (
           <div className="relative w-full max-w-4xl min-h-[280px] sm:min-h-0 sm:aspect-video rounded-md overflow-hidden border border-white/[0.08] bg-[#101218]">
             {!heroImgFailed ? (
@@ -412,17 +475,23 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
               setDraggingSplit(false);
               setBrushCursor(null);
             }}
-            className={`relative max-w-full max-h-full flex items-center justify-center rounded overflow-hidden border border-white/[0.08] bg-black ${
+            className={`relative flex items-center justify-center rounded overflow-hidden border border-white/[0.08] bg-black ${
               maskBrush.active ? 'cursor-none touch-none' : viewMode === 'split' ? 'touch-none' : ''
             }`}
-            style={{
-              aspectRatio: `${videoInfo.width} / ${videoInfo.height}`,
-              width: videoInfo.width >= videoInfo.height ? '100%' : 'auto',
-              height: videoInfo.height > videoInfo.width ? '100%' : 'auto',
-              maxHeight: '100%',
-            }}
+            style={
+              fittedStageSize
+                ? {
+                    width: `${fittedStageSize.width}px`,
+                    height: `${fittedStageSize.height}px`,
+                  }
+                : {
+                    aspectRatio: `${videoInfo.width} / ${videoInfo.height}`,
+                    maxWidth: '100%',
+                    maxHeight: '100%',
+                  }
+            }
           >
-            <canvas ref={canvasRef} className="w-full h-full block object-contain" />
+            <canvas ref={canvasRef} className="w-full h-full block" />
             <canvas
               ref={overlayCanvasRef}
               className={`absolute inset-0 w-full h-full pointer-events-none ${

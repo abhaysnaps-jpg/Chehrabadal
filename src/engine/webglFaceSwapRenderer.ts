@@ -54,6 +54,7 @@ uniform float u_feather;
 uniform float u_colorMatch;
 uniform float u_lightingMatch;
 uniform float u_expressionTransfer;
+uniform float u_expressionIntensity;
 uniform float u_mouthOpenCut;
 uniform float u_eyeBlinkBlend;
 uniform float u_brightness;
@@ -98,16 +99,22 @@ void main() {
   float userMask = texture(u_maskTex, v_uv).r;
   vec3 dstRgb = texture(u_targetTex, screenUv).rgb;
 
-  // Multi-tap low-frequency illumination separation on target and source faces
+  // 9-tap circular + cardinal low-frequency illumination separation on target face
   vec2 d1 = u_faceBlurUv;
   vec2 d2 = vec2(-u_faceBlurUv.x, u_faceBlurUv.y);
+  vec2 d3 = vec2(u_faceBlurUv.x * 1.15, 0.0);
+  vec2 d4 = vec2(0.0, u_faceBlurUv.y * 1.15);
   vec3 dstSmoothRgb = (
     dstRgb +
     texture(u_targetTex, clamp(screenUv + d1, 0.001, 0.999)).rgb +
     texture(u_targetTex, clamp(screenUv - d1, 0.001, 0.999)).rgb +
     texture(u_targetTex, clamp(screenUv + d2, 0.001, 0.999)).rgb +
-    texture(u_targetTex, clamp(screenUv - d2, 0.001, 0.999)).rgb
-  ) * 0.2;
+    texture(u_targetTex, clamp(screenUv - d2, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv + d3, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d3, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv + d4, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d4, 0.001, 0.999)).rgb
+  ) / 9.0;
 
   vec2 sd1 = u_srcBlurUv;
   vec2 sd2 = vec2(-u_srcBlurUv.x, u_srcBlurUv.y);
@@ -136,11 +143,16 @@ void main() {
   float globalMatchedCb = colYcc.y + (dstMeanYcc.y - srcMeanYcc.y);
   float globalMatchedCr = colYcc.z + (dstMeanYcc.z - srcMeanYcc.z);
 
-  // Local 3D directional relighting + expression crease detail transfer
+  // Local 3D directional relighting + weighted source vs. target expression detail
   float srcDetailY = colYcc.x - srcSmoothYcc.x;
   float dstDetailY = dstYcc.x - dstSmoothYcc.x;
   float creaseShield = 1.0 - 0.55 * v_regionWeights.y;
-  float relitY = dstSmoothYcc.x + srcDetailY * lumaGain + dstDetailY * u_expressionTransfer * 0.58 * creaseShield;
+  float targetExprWeight = 1.0 - u_expressionIntensity * 0.85;
+  float srcDetailWeight = mix(0.75, 1.2, u_expressionIntensity);
+  float relitY =
+    dstSmoothYcc.x +
+    srcDetailY * lumaGain * srcDetailWeight +
+    dstDetailY * u_expressionTransfer * 0.66 * targetExprWeight * creaseShield;
 
   float finalY = mix(globalMatchedY, relitY, u_lightingMatch);
 
@@ -232,6 +244,7 @@ export class WebGLFaceSwapRenderer {
   private faceVao: WebGLVertexArrayObject;
   private faceBuffer: WebGLBuffer;
   private sourceTextures = new Map<string, WebGLTexture>();
+  private sourceAspects = new Map<string, number>();
   private maskTexture: WebGLTexture;
   private uploadedMaskVersion = -1;
 
@@ -351,6 +364,9 @@ export class WebGLFaceSwapRenderer {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    const w = image instanceof HTMLImageElement ? image.naturalWidth || image.width : image.width;
+    const h = image instanceof HTMLImageElement ? image.naturalHeight || image.height : image.height;
+    this.sourceAspects.set(sourceId, Math.max(1, w) / Math.max(1, h));
   }
 
   public hasRegisteredSource(sourceId: string): boolean {
@@ -447,8 +463,10 @@ export class WebGLFaceSwapRenderer {
       gl.getUniformLocation(this.faceProgram, 'u_lightingMatch'),
       (settings.lightingMatch ?? 78) / 100
     );
-    const exprAmount = (settings.expressionTransfer ?? 82) / 100;
+    const exprAmount = (settings.expressionTransfer ?? 86) / 100;
+    const exprIntensity = Math.min(1, Math.max(0, (settings.expressionIntensity ?? 35) / 100));
     gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_expressionTransfer'), exprAmount);
+    gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_expressionIntensity'), exprIntensity);
     gl.uniform1f(
       gl.getUniformLocation(this.faceProgram, 'u_brightness'),
       settings.brightness / 150
@@ -462,6 +480,7 @@ export class WebGLFaceSwapRenderer {
     const overallScale = settings.scale / 100;
     const jawFactor = settings.jawScale / 100;
     const cropFraction = settings.foreheadCrop / 100;
+    const dstAspect = this.canvas.width / Math.max(1, this.canvas.height);
 
     for (let faceIdx = 0; faceIdx < targetFaces.length; faceIdx++) {
       const binding = faceBindings[faceIdx];
@@ -528,13 +547,51 @@ export class WebGLFaceSwapRenderer {
       );
 
       const expr = computeFaceExpressionState(dstLandmarks);
-      const mouthCutFactor = settings.preserveInnerMouth
+      const mouthOpenBase = settings.preserveInnerMouth
         ? Math.min(1, Math.max(0, (expr.mouthOpenRatio - 0.014) / 0.032))
         : 0;
-      const eyeBlinkBlend = exprAmount * (0.14 + 0.64 * expr.blinkFactor);
+      const mouthCutFactor = mouthOpenBase * (1.0 - exprIntensity * 0.65);
+      const eyeBlinkBlend = exprAmount * (1.0 - exprIntensity * 0.8) * (0.14 + 0.64 * expr.blinkFactor);
 
       gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_mouthOpenCut'), mouthCutFactor);
       gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_eyeBlinkBlend'), eyeBlinkBlend);
+
+      // Similarity transform from source eye-line to target eye-line in metric aspect-corrected space
+      const srcAspect = this.sourceAspects.get(binding.sourceId) ?? 1;
+      const sLx = (sourceLandmarks[33].x + sourceLandmarks[133].x) * 0.5 * srcAspect;
+      const sLy = (sourceLandmarks[33].y + sourceLandmarks[133].y) * 0.5;
+      const sRx = (sourceLandmarks[263].x + sourceLandmarks[362].x) * 0.5 * srcAspect;
+      const sRy = (sourceLandmarks[263].y + sourceLandmarks[362].y) * 0.5;
+
+      const dLx = (dstLandmarks[33].x + dstLandmarks[133].x) * 0.5 * dstAspect;
+      const dLy = (dstLandmarks[33].y + dstLandmarks[133].y) * 0.5;
+      const dRx = (dstLandmarks[263].x + dstLandmarks[362].x) * 0.5 * dstAspect;
+      const dRy = (dstLandmarks[263].y + dstLandmarks[362].y) * 0.5;
+
+      const sMidX = (sLx + sRx) * 0.5;
+      const sMidY = (sLy + sRy) * 0.5;
+      const dMidX = (dLx + dRx) * 0.5;
+      const dMidY = (dLy + dRy) * 0.5;
+
+      const sVecX = sRx - sLx;
+      const sVecY = sRy - sLy;
+      const dVecX = dRx - dLx;
+      const dVecY = dRy - dLy;
+
+      const sEyeSpan = Math.max(1e-4, Math.hypot(sVecX, sVecY));
+      const dEyeSpan = Math.max(1e-4, Math.hypot(dVecX, dVecY));
+      const simScale = dEyeSpan / sEyeSpan;
+      const deltaAngle = Math.atan2(dVecY, dVecX) - Math.atan2(sVecY, sVecX);
+      
+      // Extreme head rotation perspective transformation correction for high-motion tracking
+      const absYaw = Math.abs(expr.headYaw);
+      const isExtremeRotation = absYaw > 0.35;
+      const perspectiveCorrection = isExtremeRotation ? 1.0 - Math.min(0.40, (absYaw - 0.35) * 0.85) : 1.0;
+      
+      const cosA = Math.cos(deltaAngle) * simScale * perspectiveCorrection;
+      const sinA = Math.sin(deltaAngle) * simScale * perspectiveCorrection;
+      const yawDamp = 1 - Math.min(0.65, absYaw * 0.85);
+      const geomStrength = exprIntensity * 0.72 * yawDamp;
 
       let ptr = 0;
       const tris = topology.triangles;
@@ -551,8 +608,22 @@ export class WebGLFaceSwapRenderer {
           const srcLm = sourceLandmarks[vIdx];
           const dstLm = dstLandmarks[vIdx];
 
-          let dx = cx + (dstLm.x - cx) * overallScale + shiftX;
-          let dy = cy + (dstLm.y - cy) * overallScale + shiftY;
+          let targetX = dstLm.x;
+          let targetY = dstLm.y;
+          const eWeight = eyeWeights?.[vIdx] ?? 0;
+
+          if (geomStrength > 0.005 && alphas[vIdx] > 0) {
+            const relSx = srcLm.x * srcAspect - sMidX;
+            const relSy = srcLm.y - sMidY;
+            const mappedX = (dMidX + relSx * cosA - relSy * sinA) / Math.max(0.01, dstAspect);
+            const mappedY = dMidY + relSx * sinA + relSy * cosA;
+            const vertexExprWeight = geomStrength * alphas[vIdx] * (1.0 - 0.35 * eWeight);
+            targetX = dstLm.x + (mappedX - dstLm.x) * vertexExprWeight;
+            targetY = dstLm.y + (mappedY - dstLm.y) * vertexExprWeight;
+          }
+
+          let dx = cx + (targetX - cx) * overallScale + shiftX;
+          let dy = cy + (targetY - cy) * overallScale + shiftY;
 
           if (jawFactor !== 1 && outerMask[vIdx]) {
             const centerX = cx + shiftX;
@@ -563,13 +634,23 @@ export class WebGLFaceSwapRenderer {
 
           let edgeAlpha = alphas[vIdx];
           const mWeight = isMouthTri ? Math.max(0.85, mouthWeights?.[vIdx] ?? 1) : (mouthWeights?.[vIdx] ?? 0);
-          const eWeight = eyeWeights?.[vIdx] ?? 0;
 
           if (cropFraction > 0.01 && edgeAlpha > 0) {
             const relY = (dstLm.y - minY) / faceH;
             if (relY < cropFraction) {
               const cropFactor = Math.max(0, relY / cropFraction);
               edgeAlpha *= cropFactor * cropFactor;
+            }
+          }
+
+          // Pose-aware edge occlusion on 3/4 head turns so far cheek tucks behind target contour
+          if (Math.abs(expr.headYaw) > 0.16 && edgeAlpha > 0) {
+            const relX = (dstLm.x - cx) / Math.max(0.01, faceW * 0.5);
+            const occludedSide = expr.headYaw > 0 ? relX : -relX;
+            if (occludedSide > 0.52) {
+              const yawStrength = Math.min(1, (Math.abs(expr.headYaw) - 0.16) / 0.55);
+              const edgeFade = Math.min(1, (occludedSide - 0.52) / 0.48);
+              edgeAlpha *= 1 - yawStrength * edgeFade * 0.72;
             }
           }
 
@@ -600,6 +681,7 @@ export class WebGLFaceSwapRenderer {
       gl.deleteTexture(tex);
     }
     this.sourceTextures.clear();
+    this.sourceAspects.clear();
     gl.deleteTexture(this.maskTexture);
     gl.deleteBuffer(this.faceBuffer);
     gl.deleteVertexArray(this.faceVao);

@@ -8,8 +8,6 @@ const LEFT_EYE_IDX = 33;
 const RIGHT_EYE_IDX = 263;
 const NOSE_TIP_IDX = 1;
 const MOUTH_CENTER_IDX = 13;
-const LEFT_JAW_IDX = 234;
-const RIGHT_JAW_IDX = 454;
 
 function getFaceBounds(lms: NormalizedLandmark[]) {
   let minX = 1, maxX = 0, minY = 1, maxY = 0;
@@ -38,20 +36,11 @@ function getFaceBounds(lms: NormalizedLandmark[]) {
   };
 }
 
-function getInnerFeatureCenter(lms: NormalizedLandmark[]) {
-  const lEye = lms[LEFT_EYE_IDX];
-  const rEye = lms[RIGHT_EYE_IDX];
-  const nose = lms[NOSE_TIP_IDX];
-  const mouth = lms[MOUTH_CENTER_IDX];
-  return {
-    x: (lEye.x + rEye.x + nose.x + mouth.x) / 4,
-    y: (lEye.y + rEye.y + nose.y + mouth.y) / 4,
-  };
-}
-
 /**
  * Computes live pixel and ratio alignment metrics between a source portrait and a target face
  * under the active SwapSettings transform.
+ * Because MediaPipe Delaunay UV warping already maps source landmarks 1:1 onto target landmarks,
+ * any non-zero offsetX/offsetY or scale != 100 introduces geometric drift relative to exact lock.
  */
 export function computeAlignmentMetrics(params: {
   slotIndex: number;
@@ -72,57 +61,15 @@ export function computeAlignmentMetrics(params: {
     videoHeight,
   } = params;
 
-  const sBounds = getFaceBounds(sourceLandmarks);
   const tBounds = getFaceBounds(targetLandmarks);
 
-  const sFeat = getInnerFeatureCenter(sourceLandmarks);
-  const tFeat = getInnerFeatureCenter(targetLandmarks);
+  const deltaXPx = (settings.offsetX / 100) * tBounds.width * videoWidth;
+  const deltaYPx = (settings.offsetY / 100) * tBounds.height * videoHeight;
 
-  // Relative feature position inside canonical oval box
-  const sRelX = (sFeat.x - sBounds.cx) / sBounds.width;
-  const sRelY = (sFeat.y - sBounds.cy) / sBounds.height;
-  const tRelX = (tFeat.x - tBounds.cx) / tBounds.width;
-  const tRelY = (tFeat.y - tBounds.cy) / tBounds.height;
+  const effectiveEyeRatio = settings.scale / 100;
+  const jawRatio = settings.jawScale / 100;
 
-  // Natural proportion offset + user manual offset
-  const naturalDiffX = tRelX - sRelX;
-  const naturalDiffY = tRelY - sRelY;
-
-  const netOffsetFracX = naturalDiffX - settings.offsetX / 100;
-  const netOffsetFracY = naturalDiffY - settings.offsetY / 100;
-
-  const deltaXPx = netOffsetFracX * tBounds.width * videoWidth;
-  const deltaYPx = netOffsetFracY * tBounds.height * videoHeight;
-
-  // Eye-to-eye proportion ratio relative to face width
-  const sEyeSpan = Math.hypot(
-    sourceLandmarks[RIGHT_EYE_IDX].x - sourceLandmarks[LEFT_EYE_IDX].x,
-    sourceLandmarks[RIGHT_EYE_IDX].y - sourceLandmarks[LEFT_EYE_IDX].y
-  );
-  const tEyeSpan = Math.hypot(
-    targetLandmarks[RIGHT_EYE_IDX].x - targetLandmarks[LEFT_EYE_IDX].x,
-    targetLandmarks[RIGHT_EYE_IDX].y - targetLandmarks[LEFT_EYE_IDX].y
-  );
-
-  const sEyeNorm = sEyeSpan / sBounds.width;
-  const tEyeNorm = tEyeSpan / tBounds.width;
-  const baseEyeRatio = tEyeNorm / Math.max(0.01, sEyeNorm);
-  const effectiveEyeRatio = baseEyeRatio / Math.max(0.5, settings.scale / 100);
-
-  // Jaw width ratio
-  const sJawSpan = Math.hypot(
-    sourceLandmarks[RIGHT_JAW_IDX].x - sourceLandmarks[LEFT_JAW_IDX].x,
-    sourceLandmarks[RIGHT_JAW_IDX].y - sourceLandmarks[LEFT_JAW_IDX].y
-  );
-  const tJawSpan = Math.hypot(
-    targetLandmarks[RIGHT_JAW_IDX].x - targetLandmarks[LEFT_JAW_IDX].x,
-    targetLandmarks[RIGHT_JAW_IDX].y - targetLandmarks[LEFT_JAW_IDX].y
-  );
-  const jawRatio =
-    (tJawSpan / tBounds.width) /
-    Math.max(0.01, (sJawSpan / sBounds.width) * (settings.jawScale / 100));
-
-  // Roll angle difference in degrees
+  // Roll angle difference in degrees between source portrait pose and target video pose
   const sAngle = Math.atan2(
     sourceLandmarks[RIGHT_EYE_IDX].y - sourceLandmarks[LEFT_EYE_IDX].y,
     sourceLandmarks[RIGHT_EYE_IDX].x - sourceLandmarks[LEFT_EYE_IDX].x
@@ -133,10 +80,6 @@ export function computeAlignmentMetrics(params: {
   );
   const rollDeg = ((tAngle - sAngle) * 180) / Math.PI;
 
-  const recommendedOffsetX = Math.max(-15, Math.min(15, Math.round(naturalDiffX * 100)));
-  const recommendedOffsetY = Math.max(-15, Math.min(15, Math.round(naturalDiffY * 100)));
-  const recommendedScale = Math.max(85, Math.min(115, Math.round(baseEyeRatio * 100)));
-
   return {
     slotIndex,
     sourceName,
@@ -145,17 +88,16 @@ export function computeAlignmentMetrics(params: {
     eyeRatio: effectiveEyeRatio,
     rollDeg,
     jawRatio,
-    recommendedOffsetX,
-    recommendedOffsetY,
-    recommendedScale,
+    recommendedOffsetX: 0,
+    recommendedOffsetY: 0,
+    recommendedScale: 100,
   };
 }
 
 /**
  * Draws the Alignment Assistant precision vector guides onto the 2D overlay canvas:
  * - Cyan crosshairs & horizon line for Target Face reference anchors
- * - Amber crosshairs & projected box for Source Face transformed alignment anchors
- * - Delta connector vector between target and source centroids
+ * - Amber circles showing exact projected swap feature centers under active Scale/Offset
  */
 export function drawAlignmentAssistantOverlay(params: {
   ctx: CanvasRenderingContext2D;
@@ -170,7 +112,6 @@ export function drawAlignmentAssistantOverlay(params: {
   if (targetLandmarks.length < 468 || sourceLandmarks.length < 468) return;
 
   const tBounds = getFaceBounds(targetLandmarks);
-  const sBounds = getFaceBounds(sourceLandmarks);
 
   const overallScale = settings.scale / 100;
   const shiftX = (settings.offsetX / 100) * tBounds.width;
@@ -181,13 +122,11 @@ export function drawAlignmentAssistantOverlay(params: {
     y: lm.y * height,
   });
 
-  // Transform source landmarks into target space using current Scale + Offsets
-  const toProjectedSourcePx = (idx: number) => {
-    const sLm = sourceLandmarks[idx];
-    const relX = (sLm.x - sBounds.cx) / sBounds.width;
-    const relY = (sLm.y - sBounds.cy) / sBounds.height;
-    const x = (tBounds.cx + relX * tBounds.width * overallScale + shiftX) * width;
-    const y = (tBounds.cy + relY * tBounds.height * overallScale + shiftY) * height;
+  // Exact vertex transform used by WebGLFaceSwapRenderer for each target landmark
+  const toProjectedSwapPx = (idx: number) => {
+    const tLm = targetLandmarks[idx];
+    const x = (tBounds.cx + (tLm.x - tBounds.cx) * overallScale + shiftX) * width;
+    const y = (tBounds.cy + (tLm.y - tBounds.cy) * overallScale + shiftY) * height;
     return { x, y };
   };
 
@@ -251,11 +190,11 @@ export function drawAlignmentAssistantOverlay(params: {
 
   [tL, tR, tNose, tMouth].forEach((pt) => drawCrosshair(pt, '#38bdf8', 5));
 
-  // 2. Projected Source Anchor Crosshairs (Amber)
-  const sL = toProjectedSourcePx(LEFT_EYE_IDX);
-  const sR = toProjectedSourcePx(RIGHT_EYE_IDX);
-  const sNose = toProjectedSourcePx(NOSE_TIP_IDX);
-  const sMouth = toProjectedSourcePx(MOUTH_CENTER_IDX);
+  // 2. Projected Swap Anchor Crosshairs (Amber)
+  const sL = toProjectedSwapPx(LEFT_EYE_IDX);
+  const sR = toProjectedSwapPx(RIGHT_EYE_IDX);
+  const sNose = toProjectedSwapPx(NOSE_TIP_IDX);
+  const sMouth = toProjectedSwapPx(MOUTH_CENTER_IDX);
 
   ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
   ctx.lineWidth = 1;
@@ -272,7 +211,7 @@ export function drawAlignmentAssistantOverlay(params: {
     ctx.stroke();
   });
 
-  // 3. Delta Vector between Target Nose & Projected Source Nose
+  // 3. Delta Vector between Target Nose & Projected Swap Nose
   ctx.strokeStyle = '#f59e0b';
   ctx.lineWidth = 1.2;
   ctx.beginPath();
@@ -290,4 +229,42 @@ export function drawAlignmentAssistantOverlay(params: {
   );
 
   ctx.restore();
+}
+
+export interface AutoPilotCalibrationResult {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  jawScale: number;
+  foreheadCrop: number;
+}
+
+/**
+ * Locks exact 1:1 landmark-to-landmark correspondence (scale=100, offset=0, jawScale=100)
+ * so swapped eyes, nose, and mouth never drift off the target face, while computing
+ * adaptive forehead hairline feathering.
+ */
+export function computeAutoPilotCalibration(params: {
+  sourceLandmarks: NormalizedLandmark[];
+  targetLandmarks: NormalizedLandmark[];
+}): AutoPilotCalibrationResult {
+  const { sourceLandmarks, targetLandmarks } = params;
+  if (sourceLandmarks.length < 468 || targetLandmarks.length < 468) {
+    return { scale: 100, offsetX: 0, offsetY: 0, jawScale: 100, foreheadCrop: 18 };
+  }
+
+  const tBounds = getFaceBounds(targetLandmarks);
+
+  // Adaptive forehead hairline crop: preserve target hair/forehead when eyebrows sit lower
+  const browMidY = (targetLandmarks[105].y + targetLandmarks[334].y) * 0.5;
+  const foreheadRatio = (browMidY - tBounds.minY) / tBounds.height;
+  const foreheadCrop = Math.max(14, Math.min(24, Math.round(foreheadRatio * 78)));
+
+  return {
+    scale: 100,
+    offsetX: 0,
+    offsetY: 0,
+    jawScale: 100,
+    foreheadCrop,
+  };
 }

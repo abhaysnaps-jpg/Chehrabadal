@@ -33,6 +33,8 @@ export interface FaceExpressionState {
   leftEyeOpenness: number;
   rightEyeOpenness: number;
   blinkFactor: number;
+  /** Estimated horizontal head yaw (-1 turned left .. 0 frontal .. +1 turned right) */
+  headYaw: number;
 }
 
 function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
@@ -233,6 +235,7 @@ export function computeFaceExpressionState(
       leftEyeOpenness: 1,
       rightEyeOpenness: 1,
       blinkFactor: 0,
+      headYaw: 0,
     };
   }
 
@@ -258,10 +261,18 @@ export function computeFaceExpressionState(
   const minEyeOpen = Math.min(leftEyeOpenness, rightEyeOpenness);
   const blinkFactor = 1 - minEyeOpen;
 
+  // 3D horizontal head yaw from nose tip (1) relative to left (234) and right (454) cheek anchors
+  const leftCheekX = landmarks[234].x;
+  const rightCheekX = landmarks[454].x;
+  const midCheekX = (leftCheekX + rightCheekX) * 0.5;
+  const halfSpan = Math.max(0.01, Math.abs(rightCheekX - leftCheekX) * 0.5);
+  const headYaw = Math.max(-1, Math.min(1, (landmarks[1].x - midCheekX) / halfSpan));
+
   return {
     mouthOpenRatio,
     leftEyeOpenness,
     rightEyeOpenness,
     blinkFactor,
+    headYaw,
   };
 }

@@ -43,11 +43,14 @@ export interface ArchitectureSettings {
 }
 
 export interface SwapSettings {
+  autoPilot: boolean;
+  realismStrength: number;
   opacity: number;
   feather: number;
   colorMatch: number;
   lightingMatch: number;
   expressionTransfer: number;
+  expressionIntensity: number;
   brightness: number;
   warmth: number;
   scale: number;
@@ -79,23 +82,37 @@ export const DEFAULT_ARCHITECTURE: ArchitectureSettings = {
 };
 
 export const DEFAULT_SWAP_SETTINGS: SwapSettings = {
-  opacity: 96,
-  feather: 68,
-  colorMatch: 82,
-  lightingMatch: 78,
-  expressionTransfer: 82,
+  autoPilot: true,
+  realismStrength: 86,
+  opacity: 98,
+  feather: 74,
+  colorMatch: 86,
+  lightingMatch: 84,
+  expressionTransfer: 86,
+  expressionIntensity: 35,
   brightness: 0,
   warmth: 0,
   scale: 100,
   offsetX: 0,
   offsetY: 0,
-  foreheadCrop: 12,
+  foreheadCrop: 18,
   jawScale: 100,
   preserveInnerMouth: true,
   temporalSmoothing: 68,
   postProcess: DEFAULT_POST_PROCESS,
   architecture: DEFAULT_ARCHITECTURE,
 };
+
+export interface AutoCalibrationSummary {
+  slotIndex: number;
+  sourceName: string;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  jawScale: number;
+  foreheadCrop: number;
+  calibratedAt: number;
+}
 
 export interface FacePreset {
   id: string;
@@ -122,6 +139,27 @@ export interface FaceSlotBinding {
 }
 
 export type FaceSlotMap = Record<number, string | null>;
+
+export interface FaceDescriptor {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  eyeToFaceRatio: number;
+  jawToFaceRatio: number;
+  skinMean: [number, number, number];
+}
+
+export interface ExtractedTargetFace {
+  slotIndex: number;
+  label: string;
+  thumbnailUrl: string;
+  timestampSec: number;
+  appearances: number;
+  bestScore: number;
+  landmarks: NormalizedLandmark[];
+  descriptor: FaceDescriptor;
+}
 
 export interface AlignmentMetrics {
   slotIndex: number;

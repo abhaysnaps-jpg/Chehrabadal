@@ -1,6 +1,7 @@
 import type {
   ExportConfig,
   ExportProgressState,
+  ExtractedTargetFace,
   FaceSlotBinding,
   FaceSlotMap,
   LoadedSourceIdentity,
@@ -14,6 +15,7 @@ import {
   smoothBatchBidirectional,
   TemporalPostProcessor,
 } from './temporalPostProcessor';
+import { matchFacesToExtractedSlots } from './videoFaceExtractor';
 import { WebGLFaceSwapRenderer } from './webglFaceSwapRenderer';
 
 export interface ExportJobController {
@@ -102,32 +104,28 @@ interface DecodedBatchFrame {
   fromCache: boolean;
 }
 
-function buildBindingsForCount(
-  count: number,
+function buildBindingsForFaces(
+  faces: NormalizedLandmark[][],
+  colorStats: ColorStats[],
+  extractedFaces: ExtractedTargetFace[],
   sourceRegistry: Record<string, LoadedSourceIdentity>,
   faceSlotMap: FaceSlotMap,
   fallbackSourceId: string | null
 ): Array<FaceSlotBinding | null> {
-  const bindings: Array<FaceSlotBinding | null> = [];
-  for (let i = 0; i < count; i++) {
-    const mappedId = i in faceSlotMap ? faceSlotMap[i] : fallbackSourceId;
-    if (!mappedId) {
-      bindings.push(null);
-      continue;
-    }
+  const matchedSlots = matchFacesToExtractedSlots(faces, colorStats, extractedFaces);
+  return faces.map((_, i) => {
+    const slotIdx = matchedSlots[i] ?? i;
+    const mappedId = slotIdx in faceSlotMap ? faceSlotMap[slotIdx] : fallbackSourceId;
+    if (!mappedId) return null;
     const src = sourceRegistry[mappedId];
-    if (!src) {
-      bindings.push(null);
-      continue;
-    }
-    bindings.push({
+    if (!src) return null;
+    return {
       sourceId: src.id,
       sourceLandmarks: src.landmarks,
       topology: src.topology,
       srcColorStats: src.colorStats,
-    });
-  }
-  return bindings;
+    };
+  });
 }
 
 export function startUnlimitedVideoExport(params: {
@@ -140,6 +138,7 @@ export function startUnlimitedVideoExport(params: {
   sourceRegistry: Record<string, LoadedSourceIdentity>;
   faceSlotMap: FaceSlotMap;
   fallbackSourceId: string | null;
+  extractedFaces?: ExtractedTargetFace[];
   maskCanvas?: HTMLCanvasElement;
   maskVersion?: number;
   settings: SwapSettings;
@@ -156,6 +155,7 @@ export function startUnlimitedVideoExport(params: {
     sourceRegistry,
     faceSlotMap,
     fallbackSourceId,
+    extractedFaces = [],
     maskCanvas,
     maskVersion = 1,
     settings,
@@ -409,8 +409,10 @@ export function startUnlimitedVideoExport(params: {
                   : postProcess,
             });
 
-            const bindings = buildBindingsForCount(
-              stabilized.faces.length,
+            const bindings = buildBindingsForFaces(
+              stabilized.faces,
+              stabilized.colorStats,
+              extractedFaces,
               sourceRegistry,
               faceSlotMap,
               fallbackSourceId
@@ -521,8 +523,10 @@ export function startUnlimitedVideoExport(params: {
               settings: postProcess,
             });
 
-            const bindings = buildBindingsForCount(
-              stabilized.faces.length,
+            const bindings = buildBindingsForFaces(
+              stabilized.faces,
+              stabilized.colorStats,
+              extractedFaces,
               sourceRegistry,
               faceSlotMap,
               fallbackSourceId

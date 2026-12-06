@@ -64,6 +64,7 @@ interface FaceFilterState {
   filtersY: OneEuroScalarFilter[];
   filtersZ: OneEuroScalarFilter[];
   lastGoodLandmarks: NormalizedLandmark[] | null;
+  lastCentroid: { x: number; y: number } | null;
   missedFramesCount: number;
   smoothedColor: ColorStats | null;
   recentHistory: NormalizedLandmark[][];
@@ -75,10 +76,24 @@ function createFaceFilterState(numLandmarks = 478): FaceFilterState {
     filtersY: Array.from({ length: numLandmarks }, () => new OneEuroScalarFilter()),
     filtersZ: Array.from({ length: numLandmarks }, () => new OneEuroScalarFilter()),
     lastGoodLandmarks: null,
+    lastCentroid: null,
     missedFramesCount: 0,
     smoothedColor: null,
     recentHistory: [],
   };
+}
+
+function computeFaceCentroid(lms: NormalizedLandmark[]): { x: number; y: number } {
+  const count = Math.min(468, lms.length);
+  if (count === 0) return { x: 0.5, y: 0.5 };
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < count; i += 4) {
+    sx += lms[i].x;
+    sy += lms[i].y;
+  }
+  const n = Math.ceil(count / 4);
+  return { x: sx / n, y: sy / n };
 }
 
 /**
@@ -98,11 +113,12 @@ function measureFaceJump(a: NormalizedLandmark[], b: NormalizedLandmark[]): numb
 
 /**
  * Temporal Post-Processor implementing:
- * 1. Adaptive One-Euro filtering across all 468+ facial landmarks
- * 2. Bidirectional / multi-frame sliding window averaging (for batch & preview smoothing)
- * 3. Single-frame outlier spike rejection
- * 4. Drop-frame anti-flicker hold when detection momentarily drops on motion blur
- * 5. Temporal exposure & RGB color stabilization
+ * 1. Centroid-matched slot stability across frames so multi-face identities do not flip
+ * 2. Adaptive One-Euro filtering across all 468+ facial landmarks
+ * 3. Bidirectional / multi-frame sliding window averaging (for batch & preview smoothing)
+ * 4. Single-frame outlier spike rejection
+ * 5. Drop-frame anti-flicker hold when detection momentarily drops on motion blur
+ * 6. Temporal exposure & RGB color stabilization
  */
 export class TemporalPostProcessor {
   private faceStates: FaceFilterState[] = [];
@@ -140,16 +156,56 @@ export class TemporalPostProcessor {
     // Color stabilization alpha (higher stabilization -> slower color adaptation)
     const colorAlpha = Math.max(0.06, 1.0 - (settings.colorStabilization / 100) * 0.9);
 
-    const maxSlots = Math.max(detectedFaces.length, this.faceStates.length);
+    // Pair incoming detections to existing filter states by closest centroid
+    const incomingCentroids = detectedFaces.map((f) => computeFaceCentroid(f));
+    const slotToIncoming = new Map<number, number>();
+    const usedIncoming = new Set<number>();
+
+    const pairs: Array<{ slot: number; detIdx: number; dist: number }> = [];
+    for (let slot = 0; slot < this.faceStates.length; slot++) {
+      const prevCenter = this.faceStates[slot].lastCentroid;
+      if (!prevCenter) continue;
+      for (let d = 0; d < detectedFaces.length; d++) {
+        if (!detectedFaces[d] || detectedFaces[d].length < 468) continue;
+        const c = incomingCentroids[d];
+        const dist = Math.hypot(c.x - prevCenter.x, c.y - prevCenter.y);
+        if (dist < 0.22) {
+          pairs.push({ slot, detIdx: d, dist });
+        }
+      }
+    }
+    pairs.sort((a, b) => a.dist - b.dist);
+    for (const p of pairs) {
+      if (slotToIncoming.has(p.slot) || usedIncoming.has(p.detIdx)) continue;
+      slotToIncoming.set(p.slot, p.detIdx);
+      usedIncoming.add(p.detIdx);
+    }
+
+    // Assign any unmatched incoming faces (sorted left-to-right for deterministic order) to free slots
+    const unmatchedDet = detectedFaces
+      .map((_, d) => d)
+      .filter((d) => !usedIncoming.has(d) && detectedFaces[d] && detectedFaces[d].length >= 468)
+      .sort((a, b) => incomingCentroids[a].x - incomingCentroids[b].x);
+
+    for (const d of unmatchedDet) {
+      let targetSlot = this.faceStates.findIndex(
+        (st, idx) => !slotToIncoming.has(idx) && !st.lastGoodLandmarks
+      );
+      if (targetSlot === -1) {
+        targetSlot = this.faceStates.length;
+        this.faceStates.push(createFaceFilterState());
+      }
+      slotToIncoming.set(targetSlot, d);
+      usedIncoming.add(d);
+    }
+
     const outFaces: NormalizedLandmark[][] = [];
     const outStats: ColorStats[] = [];
 
-    for (let slot = 0; slot < maxSlots; slot++) {
-      if (!this.faceStates[slot]) {
-        this.faceStates[slot] = createFaceFilterState();
-      }
+    for (let slot = 0; slot < this.faceStates.length; slot++) {
       const state = this.faceStates[slot];
-      const incoming = detectedFaces[slot];
+      const detIdx = slotToIncoming.get(slot);
+      const incoming = detIdx !== undefined ? detectedFaces[detIdx] : undefined;
 
       if (!incoming || incoming.length < 468) {
         // Drop-frame hold: retain last valid pose briefly to prevent 1-frame flicker
@@ -159,12 +215,14 @@ export class TemporalPostProcessor {
           if (state.smoothedColor) outStats.push(state.smoothedColor);
         } else {
           state.lastGoodLandmarks = null;
+          state.lastCentroid = null;
           state.recentHistory = [];
         }
         continue;
       }
 
       state.missedFramesCount = 0;
+      state.lastCentroid = incomingCentroids[detIdx!];
 
       // Outlier spike rejection: blend sudden impossible single-frame jumps (> 11% frame jump)
       let candidate = incoming;
@@ -237,7 +295,7 @@ export class TemporalPostProcessor {
       outFaces.push(filteredFace);
 
       // Stabilize color statistics over time
-      const rawStat = rawColorStats[slot];
+      const rawStat = rawColorStats[detIdx!];
       if (rawStat) {
         if (!state.smoothedColor) {
           state.smoothedColor = rawStat;

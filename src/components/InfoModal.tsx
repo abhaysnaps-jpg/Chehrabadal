@@ -90,7 +90,7 @@ export const InfoModal: React.FC<InfoModalProps> = ({ topic, onClose }) => {
         ) : (
           <div className="mt-5 space-y-4 text-sm text-[#c7cdd9] leading-relaxed">
             <p>
-              चरित्र बदलो चेहरा नहीं executes facial landmark detection, Delaunay mesh warping, skin-tone color
+              swappy.fappy executes facial landmark detection, Delaunay mesh warping, skin-tone color
               transfer, and video encoding locally inside your browser using WebAssembly and WebGL2.
             </p>
             <p>

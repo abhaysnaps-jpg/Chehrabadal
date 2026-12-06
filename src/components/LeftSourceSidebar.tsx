@@ -2,7 +2,12 @@ import React, { useRef, useState } from 'react';
 import { Camera, Film, ImagePlus, Upload, User, X } from 'lucide-react';
 import { PRESET_FACES } from '../engine/faceConstants';
 import { formatDurationCompact, formatFileSize } from '../engine/timeFormat';
-import type { FaceSlotMap, LoadedSourceIdentity, VideoSourceInfo } from '../types/studio';
+import type {
+  ExtractedTargetFace,
+  FaceSlotMap,
+  LoadedSourceIdentity,
+  VideoSourceInfo,
+} from '../types/studio';
 
 export interface CustomPortraitEntry {
   id: string;
@@ -17,6 +22,9 @@ interface LeftSourceSidebarProps {
   activeAssignSlot: number | 'all';
   fallbackSourceId: string | null;
   faceSlotMap: FaceSlotMap;
+  extractedFaces: ExtractedTargetFace[];
+  isScanningFaces: boolean;
+  scanProgress: { scanned: number; total: number } | null;
   customPortraits: CustomPortraitEntry[];
   sourceRegistry: Record<string, LoadedSourceIdentity>;
   sourceDetecting: boolean;
@@ -27,6 +35,7 @@ interface LeftSourceSidebarProps {
   onStartLiveCamera: () => void;
   onStopLiveCamera: () => void;
   onLoadSampleClip: () => void;
+  onOpenReplacementPicker: () => void;
   onAssignSourceToActiveSlot: (sourceId: string, name: string, url: string) => void;
   onUploadSourceFace: (file: File) => void;
   onSelectAssignSlot: (slot: number | 'all') => void;
@@ -40,6 +49,9 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
   activeAssignSlot,
   fallbackSourceId,
   faceSlotMap,
+  extractedFaces,
+  isScanningFaces,
+  scanProgress,
   customPortraits,
   sourceRegistry,
   sourceDetecting,
@@ -50,6 +62,7 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
   onStartLiveCamera,
   onStopLiveCamera,
   onLoadSampleClip,
+  onOpenReplacementPicker,
   onAssignSourceToActiveSlot,
   onUploadSourceFace,
   onSelectAssignSlot,
@@ -77,7 +90,7 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
         ? faceSlotMap[activeAssignSlot]
         : fallbackSourceId;
 
-  const slotCount = Math.max(2, detectedVideoFacesCount);
+  const slotCount = Math.max(2, detectedVideoFacesCount, extractedFaces.length);
 
   const getSourceLabel = (sourceId: string | null | undefined): string => {
     if (!sourceId) return 'Original';
@@ -199,14 +212,35 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
 
       {/* Multi-Face Target Mapping Slots */}
       <div className="p-3.5 border-b border-white/[0.07]">
-        <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center justify-between gap-2 mb-2">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
             Multi-Face Map
           </span>
-          <span className="text-[11px] font-mono text-[#7e8796] tabular-nums">
-            {detectedVideoFacesCount} live
-          </span>
+          {extractedFaces.length > 0 ? (
+            <button
+              type="button"
+              onClick={onOpenReplacementPicker}
+              className="text-[11px] font-medium text-blue-300 hover:text-blue-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Pick Faces
+            </button>
+          ) : (
+            <span className="text-[11px] font-mono text-[#7e8796] tabular-nums">
+              {detectedVideoFacesCount} live
+            </span>
+          )}
         </div>
+
+        {isScanningFaces && (
+          <div className="mb-2 px-2.5 py-1.5 rounded bg-[#14171f] border border-white/[0.06] text-[11px] text-[#9aa3b2] flex items-center justify-between">
+            <span>Extracting faces...</span>
+            {scanProgress && (
+              <span className="font-mono tabular-nums text-[#7e8796]">
+                {scanProgress.scanned}/{scanProgress.total}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="space-y-1">
           <button
@@ -228,6 +262,7 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
             const isSelected = activeAssignSlot === idx;
             const mappedId = idx in faceSlotMap ? faceSlotMap[idx] : fallbackSourceId;
             const isExplicitlySkipped = idx in faceSlotMap && faceSlotMap[idx] === null;
+            const extracted = extractedFaces.find((f) => f.slotIndex === idx);
 
             return (
               <div
@@ -241,12 +276,24 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
                 <button
                   type="button"
                   onClick={() => onSelectAssignSlot(idx)}
-                  className="flex-1 flex items-center justify-between px-2.5 py-1.5 text-[11px] text-left cursor-pointer min-w-0"
+                  className="flex-1 flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] text-left cursor-pointer min-w-0"
                 >
-                  <span className="font-mono tabular-nums">Face #{idx + 1}</span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    {extracted?.thumbnailUrl ? (
+                      <img
+                        src={extracted.thumbnailUrl}
+                        alt={extracted.label}
+                        referrerPolicy="no-referrer"
+                        className="w-5 h-5 rounded-sm object-cover shrink-0 border border-white/[0.1]"
+                      />
+                    ) : null}
+                    <span className="font-mono tabular-nums truncate">
+                      {extracted ? extracted.label : `Face #${idx + 1}`}
+                    </span>
+                  </div>
                   <span
-                    className={`font-mono text-[10px] truncate ml-2 ${
-                      isExplicitlySkipped ? 'text-[#6d7583]' : 'text-[#d1d6e0]'
+                    className={`font-mono text-[10px] truncate ml-1 ${
+                      isExplicitlySkipped || !mappedId ? 'text-[#6d7583]' : 'text-[#d1d6e0]'
                     }`}
                   >
                     {getSourceLabel(mappedId)}
@@ -267,7 +314,9 @@ export const LeftSourceSidebar: React.FC<LeftSourceSidebarProps> = ({
         </div>
 
         <p className="mt-2 text-[10px] text-[#6d7583] leading-snug">
-          Select a slot above, then click a portrait below to assign unique faces simultaneously.
+          {extractedFaces.length > 0
+            ? 'Click Pick Faces or choose a person above, then pick a portrait below.'
+            : 'Select a slot above, then click a portrait below to assign unique faces.'}
         </p>
       </div>
 

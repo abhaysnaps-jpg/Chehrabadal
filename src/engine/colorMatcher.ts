@@ -37,10 +37,7 @@ export class SkinColorSampler {
       this.scratchCtx.drawImage(media, 0, 0, this.sampleSize, this.sampleSize);
       const imageData = this.scratchCtx.getImageData(0, 0, this.sampleSize, this.sampleSize).data;
 
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      const samples: Array<[number, number, number]> = [];
+      const samples: Array<{ r: number; g: number; b: number; luma: number }> = [];
 
       for (const idx of SKIN_SAMPLE_INDICES) {
         const lm = landmarks[idx];
@@ -50,19 +47,31 @@ export class SkinColorSampler {
         const r = imageData[offset] / 255;
         const g = imageData[offset + 1] / 255;
         const b = imageData[offset + 2] / 255;
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-        // Ignore completely black border pixels
-        if (r + g + b > 0.04) {
-          samples.push([r, g, b]);
-          sumR += r;
-          sumG += g;
-          sumB += b;
+        // Ignore completely black border pixels or blown-out white specular highlights
+        if (luma > 0.04 && luma < 0.96) {
+          samples.push({ r, g, b, luma });
         }
       }
 
-      if (samples.length < 5) return DEFAULT_STATS;
+      if (samples.length < 6) return DEFAULT_STATS;
 
-      const n = samples.length;
+      // Sort by luminance and trim top/bottom 15% outliers (hair, beard edge, deep shadow, glare)
+      samples.sort((a, b) => a.luma - b.luma);
+      const trim = Math.floor(samples.length * 0.15);
+      const core = samples.slice(trim, Math.max(trim + 4, samples.length - trim));
+
+      const n = core.length;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      for (const s of core) {
+        sumR += s.r;
+        sumG += s.g;
+        sumB += s.b;
+      }
+
       const meanR = sumR / n;
       const meanG = sumG / n;
       const meanB = sumB / n;
@@ -71,10 +80,10 @@ export class SkinColorSampler {
       let varG = 0;
       let varB = 0;
 
-      for (const [r, g, b] of samples) {
-        varR += (r - meanR) * (r - meanR);
-        varG += (g - meanG) * (g - meanG);
-        varB += (b - meanB) * (b - meanB);
+      for (const s of core) {
+        varR += (s.r - meanR) * (s.r - meanR);
+        varG += (s.g - meanG) * (s.g - meanG);
+        varB += (s.b - meanB) * (s.b - meanB);
       }
 
       return {
