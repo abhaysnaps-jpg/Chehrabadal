@@ -1,6 +1,11 @@
-import type { NormalizedLandmark, SwapSettings, ViewMode } from '../types/studio';
+import type {
+  FaceSlotBinding,
+  NormalizedLandmark,
+  SwapSettings,
+  ViewMode,
+} from '../types/studio';
 import type { ColorStats } from './colorMatcher';
-import { computeMouthOpenRatio, type FaceMeshTopology } from './faceMeshTopology';
+import { computeFaceExpressionState, type FaceMeshTopology } from './faceMeshTopology';
 
 const BG_VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
@@ -24,24 +29,36 @@ const FACE_VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
 in vec2 a_uv;
 in float a_edgeAlpha;
+in vec2 a_regionWeights;
 out vec2 v_uv;
 out float v_edgeAlpha;
+out vec2 v_regionWeights;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
   v_uv = a_uv;
   v_edgeAlpha = a_edgeAlpha;
+  v_regionWeights = a_regionWeights;
 }`;
 
 const FACE_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 uniform sampler2D u_sourceTex;
+uniform sampler2D u_maskTex;
+uniform sampler2D u_targetTex;
 uniform vec2 u_resolution;
+uniform vec2 u_faceBlurUv;
+uniform vec2 u_srcBlurUv;
 uniform float u_splitX;
 uniform float u_opacity;
 uniform float u_feather;
 uniform float u_colorMatch;
+uniform float u_lightingMatch;
+uniform float u_expressionTransfer;
+uniform float u_mouthOpenCut;
+uniform float u_eyeBlinkBlend;
 uniform float u_brightness;
 uniform float u_warmth;
+uniform float u_showMaskTint;
 uniform vec3 u_srcMean;
 uniform vec3 u_srcStd;
 uniform vec3 u_dstMean;
@@ -49,35 +66,123 @@ uniform vec3 u_dstStd;
 
 in vec2 v_uv;
 in float v_edgeAlpha;
+in vec2 v_regionWeights;
 out vec4 outColor;
 
+vec3 rgbToYCbCr(vec3 c) {
+  float y  =  0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+  float cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b;
+  float cr =  0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b;
+  return vec3(y, cb, cr);
+}
+
+vec3 yCbCrToRgb(vec3 ycc) {
+  float r = ycc.x + 1.402 * ycc.z;
+  float g = ycc.x - 0.344136 * ycc.y - 0.714136 * ycc.z;
+  float b = ycc.x + 1.772 * ycc.y;
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
 void main() {
-  // Split wipe cutoff (original on left, swapped on right)
   float screenX = gl_FragCoord.x / max(1.0, u_resolution.x);
   if (screenX < u_splitX) {
     discard;
   }
 
+  vec2 screenUv = vec2(
+    screenX,
+    1.0 - gl_FragCoord.y / max(1.0, u_resolution.y)
+  );
+
   vec4 texColor = texture(u_sourceTex, v_uv);
-  vec3 col = texColor.rgb;
+  float userMask = texture(u_maskTex, v_uv).r;
+  vec3 dstRgb = texture(u_targetTex, screenUv).rgb;
 
-  // Reinhard-style RGB mean/std transfer from source skin to target lighting
-  vec3 normalized = (col - u_srcMean) / max(u_srcStd, vec3(0.03));
-  vec3 matched = normalized * u_dstStd + u_dstMean;
-  matched = clamp(matched, 0.0, 1.0);
+  // Multi-tap low-frequency illumination separation on target and source faces
+  vec2 d1 = u_faceBlurUv;
+  vec2 d2 = vec2(-u_faceBlurUv.x, u_faceBlurUv.y);
+  vec3 dstSmoothRgb = (
+    dstRgb +
+    texture(u_targetTex, clamp(screenUv + d1, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d1, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv + d2, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d2, 0.001, 0.999)).rgb
+  ) * 0.2;
 
-  col = mix(col, matched, u_colorMatch);
+  vec2 sd1 = u_srcBlurUv;
+  vec2 sd2 = vec2(-u_srcBlurUv.x, u_srcBlurUv.y);
+  vec3 srcSmoothRgb = (
+    texColor.rgb +
+    texture(u_sourceTex, clamp(v_uv + sd1, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv - sd1, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv + sd2, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv - sd2, 0.001, 0.999)).rgb
+  ) * 0.2;
 
-  // Fine brightness and warmth/tint trim
+  vec3 colYcc = rgbToYCbCr(texColor.rgb);
+  vec3 srcSmoothYcc = rgbToYCbCr(srcSmoothRgb);
+  vec3 dstYcc = rgbToYCbCr(dstRgb);
+  vec3 dstSmoothYcc = rgbToYCbCr(dstSmoothRgb);
+
+  vec3 srcMeanYcc = rgbToYCbCr(u_srcMean);
+  vec3 dstMeanYcc = rgbToYCbCr(u_dstMean);
+
+  float srcLumaStd = max(0.05, 0.299 * u_srcStd.r + 0.587 * u_srcStd.g + 0.114 * u_srcStd.b);
+  float dstLumaStd = max(0.05, 0.299 * u_dstStd.r + 0.587 * u_dstStd.g + 0.114 * u_dstStd.b);
+  float lumaGain = clamp(dstLumaStd / srcLumaStd, 0.74, 1.32);
+
+  // Global skin color matching
+  float globalMatchedY = (colYcc.x - srcMeanYcc.x) * lumaGain + dstMeanYcc.x;
+  float globalMatchedCb = colYcc.y + (dstMeanYcc.y - srcMeanYcc.y);
+  float globalMatchedCr = colYcc.z + (dstMeanYcc.z - srcMeanYcc.z);
+
+  // Local 3D directional relighting + expression crease detail transfer
+  float srcDetailY = colYcc.x - srcSmoothYcc.x;
+  float dstDetailY = dstYcc.x - dstSmoothYcc.x;
+  float creaseShield = 1.0 - 0.55 * v_regionWeights.y;
+  float relitY = dstSmoothYcc.x + srcDetailY * lumaGain + dstDetailY * u_expressionTransfer * 0.58 * creaseShield;
+
+  float finalY = mix(globalMatchedY, relitY, u_lightingMatch);
+
+  // Local directional warmth/tint wrapping (for colored/side lighting)
+  float localCb = dstSmoothYcc.y + (colYcc.y - srcSmoothYcc.y);
+  float localCr = dstSmoothYcc.z + (colYcc.z - srcSmoothYcc.z);
+  float matchedCb = mix(globalMatchedCb, localCb, u_lightingMatch * 0.65);
+  float matchedCr = mix(globalMatchedCr, localCr, u_lightingMatch * 0.65);
+
+  vec3 matchedRgb = yCbCrToRgb(vec3(
+    clamp(finalY, 0.0, 1.0),
+    mix(colYcc.y, matchedCb, u_colorMatch),
+    mix(colYcc.z, matchedCr, u_colorMatch)
+  ));
+
+  vec3 col = mix(texColor.rgb, matchedRgb, max(u_colorMatch, u_lightingMatch * 0.5));
+
   col += vec3(u_brightness);
   col.r += u_warmth;
   col.b -= u_warmth;
   col = clamp(col, 0.0, 1.0);
 
-  float featherWidth = mix(0.06, 0.95, u_feather);
-  float alpha = smoothstep(0.0, featherWidth, v_edgeAlpha) * u_opacity;
+  // Smooth boundary feathering + dynamic mouth/blink adaptation
+  float featherWidth = mix(0.12, 0.94, u_feather);
+  float edgeBlend = smoothstep(0.0, featherWidth, v_edgeAlpha);
 
-  outColor = vec4(col, alpha);
+  // Converge perimeter lighting cleanly to target pixel to eliminate sticker seams
+  float borderConvergence = (1.0 - edgeBlend) * 0.65;
+  col = mix(col, dstRgb, borderConvergence);
+
+  float baseAlpha = edgeBlend * u_opacity;
+  float mouthAlpha = 1.0 - v_regionWeights.x * u_mouthOpenCut;
+  float eyeAlpha = 1.0 - v_regionWeights.y * u_eyeBlinkBlend;
+  float finalAlpha = baseAlpha * userMask * clamp(mouthAlpha, 0.0, 1.0) * clamp(eyeAlpha, 0.15, 1.0);
+
+  if (u_showMaskTint > 0.5 && userMask < 0.95 && v_edgeAlpha > 0.05) {
+    float maskOverlayAlpha = (1.0 - userMask) * 0.48;
+    outColor = vec4(mix(col, vec3(0.92, 0.24, 0.24), 0.85), max(finalAlpha, maskOverlayAlpha));
+    return;
+  }
+
+  outColor = vec4(col, finalAlpha);
 }`;
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
@@ -126,10 +231,10 @@ export class WebGLFaceSwapRenderer {
   private faceProgram: WebGLProgram;
   private faceVao: WebGLVertexArrayObject;
   private faceBuffer: WebGLBuffer;
-  private sourceTexture: WebGLTexture;
-  private hasSourceTexture = false;
+  private sourceTextures = new Map<string, WebGLTexture>();
+  private maskTexture: WebGLTexture;
+  private uploadedMaskVersion = -1;
 
-  // Reusable interleaved vertex array: [x, y, u, v, edgeAlpha] per vertex (3 per triangle)
   private vertexStaging = new Float32Array(0);
 
   constructor(canvas: HTMLCanvasElement) {
@@ -145,7 +250,6 @@ export class WebGLFaceSwapRenderer {
     }
     this.gl = gl;
 
-    // Background quad setup
     this.bgProgram = createProgram(gl, BG_VERTEX_SHADER, BG_FRAGMENT_SHADER);
     const bgVao = gl.createVertexArray();
     if (!bgVao) throw new Error('Failed to create background VAO');
@@ -154,7 +258,6 @@ export class WebGLFaceSwapRenderer {
     const bgBuf = gl.createBuffer();
     gl.bindVertexArray(bgVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
-    // Clip space quad + flipped Y UV for HTMLVideoElement
     const quadVerts = new Float32Array([
       -1, -1, 0, 1,
        1, -1, 1, 1,
@@ -172,7 +275,6 @@ export class WebGLFaceSwapRenderer {
     gl.enableVertexAttribArray(bgUvLoc);
     gl.vertexAttribPointer(bgUvLoc, 2, gl.FLOAT, false, 16, 8);
 
-    // Face mesh setup
     this.faceProgram = createProgram(gl, FACE_VERTEX_SHADER, FACE_FRAGMENT_SHADER);
     const faceVao = gl.createVertexArray();
     const faceBuf = gl.createBuffer();
@@ -183,20 +285,41 @@ export class WebGLFaceSwapRenderer {
     gl.bindVertexArray(faceVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, faceBuf);
 
+    // Stride = 7 floats * 4 bytes = 28 bytes (pos.xy, uv.xy, edgeAlpha, regionWeights.xy)
     const fPosLoc = gl.getAttribLocation(this.faceProgram, 'a_pos');
     const fUvLoc = gl.getAttribLocation(this.faceProgram, 'a_uv');
     const fEdgeLoc = gl.getAttribLocation(this.faceProgram, 'a_edgeAlpha');
+    const fRegionLoc = gl.getAttribLocation(this.faceProgram, 'a_regionWeights');
     gl.enableVertexAttribArray(fPosLoc);
-    gl.vertexAttribPointer(fPosLoc, 2, gl.FLOAT, false, 20, 0);
+    gl.vertexAttribPointer(fPosLoc, 2, gl.FLOAT, false, 28, 0);
     gl.enableVertexAttribArray(fUvLoc);
-    gl.vertexAttribPointer(fUvLoc, 2, gl.FLOAT, false, 20, 8);
+    gl.vertexAttribPointer(fUvLoc, 2, gl.FLOAT, false, 28, 8);
     gl.enableVertexAttribArray(fEdgeLoc);
-    gl.vertexAttribPointer(fEdgeLoc, 1, gl.FLOAT, false, 20, 16);
+    gl.vertexAttribPointer(fEdgeLoc, 1, gl.FLOAT, false, 28, 16);
+    gl.enableVertexAttribArray(fRegionLoc);
+    gl.vertexAttribPointer(fRegionLoc, 2, gl.FLOAT, false, 28, 20);
 
     gl.bindVertexArray(null);
 
     this.targetTexture = this.createConfiguredTexture();
-    this.sourceTexture = this.createConfiguredTexture();
+    this.maskTexture = this.createConfiguredTexture();
+
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([255, 255, 255, 255])
+    );
+  }
+
+  public getCanvas(): HTMLCanvasElement {
+    return this.canvas;
   }
 
   private createConfiguredTexture(): WebGLTexture {
@@ -211,12 +334,36 @@ export class WebGLFaceSwapRenderer {
     return tex;
   }
 
-  public setSourceImage(image: HTMLImageElement | HTMLCanvasElement): void {
+  /**
+   * Registers or updates a named source face texture in the GPU texture pool
+   * so multiple unique source portraits can be swapped simultaneously in one render pass.
+   */
+  public registerSourceImage(
+    sourceId: string,
+    image: HTMLImageElement | HTMLCanvasElement
+  ): void {
     const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.sourceTexture);
+    let tex = this.sourceTextures.get(sourceId);
+    if (!tex) {
+      tex = this.createConfiguredTexture();
+      this.sourceTextures.set(sourceId, tex);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    this.hasSourceTexture = true;
+  }
+
+  public hasRegisteredSource(sourceId: string): boolean {
+    return this.sourceTextures.has(sourceId);
+  }
+
+  public syncMaskCanvas(maskCanvas: HTMLCanvasElement, version: number): void {
+    if (this.uploadedMaskVersion === version) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
+    this.uploadedMaskVersion = version;
   }
 
   public resize(width: number, height: number): void {
@@ -231,32 +378,28 @@ export class WebGLFaceSwapRenderer {
 
   public renderFrame(params: {
     video: TexImageSource;
-    sourceLandmarks: NormalizedLandmark[] | null;
-    topology: FaceMeshTopology | null;
     targetFaces: NormalizedLandmark[][];
-    selectedFaceIndex: number | 'all';
+    /** Per-target-face source binding (null skips swapping that specific face index) */
+    faceBindings: Array<FaceSlotBinding | null>;
     settings: SwapSettings;
-    srcColorStats: ColorStats;
     dstColorStatsList: ColorStats[];
     viewMode: ViewMode;
     splitRatio: number;
+    showMaskTint?: boolean;
   }): void {
     const {
       video,
-      sourceLandmarks,
-      topology,
       targetFaces,
-      selectedFaceIndex,
+      faceBindings,
       settings,
-      srcColorStats,
       dstColorStatsList,
       viewMode,
       splitRatio,
+      showMaskTint = false,
     } = params;
 
     const gl = this.gl;
 
-    // 1. Upload target video frame & draw full background
     gl.disable(gl.BLEND);
     gl.useProgram(this.bgProgram);
     gl.activeTexture(gl.TEXTURE0);
@@ -268,24 +411,22 @@ export class WebGLFaceSwapRenderer {
     gl.bindVertexArray(this.bgVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    if (
-      viewMode === 'original' ||
-      !this.hasSourceTexture ||
-      !sourceLandmarks ||
-      !topology ||
-      targetFaces.length === 0
-    ) {
+    if (viewMode === 'original' || targetFaces.length === 0) {
       gl.bindVertexArray(null);
       return;
     }
 
-    // 2. Render each selected target face mesh
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.faceProgram);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sourceTexture);
-    gl.uniform1i(gl.getUniformLocation(this.faceProgram, 'u_sourceTex'), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
+    gl.uniform1i(gl.getUniformLocation(this.faceProgram, 'u_maskTex'), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.targetTexture);
+    gl.uniform1i(gl.getUniformLocation(this.faceProgram, 'u_targetTex'), 2);
 
     gl.uniform2f(
       gl.getUniformLocation(this.faceProgram, 'u_resolution'),
@@ -303,69 +444,142 @@ export class WebGLFaceSwapRenderer {
       settings.colorMatch / 100
     );
     gl.uniform1f(
+      gl.getUniformLocation(this.faceProgram, 'u_lightingMatch'),
+      (settings.lightingMatch ?? 78) / 100
+    );
+    const exprAmount = (settings.expressionTransfer ?? 82) / 100;
+    gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_expressionTransfer'), exprAmount);
+    gl.uniform1f(
       gl.getUniformLocation(this.faceProgram, 'u_brightness'),
       settings.brightness / 150
     );
     gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_warmth'), settings.warmth / 200);
-    gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_srcMean'), srcColorStats.mean);
-    gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_srcStd'), srcColorStats.std);
+    gl.uniform1f(
+      gl.getUniformLocation(this.faceProgram, 'u_showMaskTint'),
+      showMaskTint ? 1.0 : 0.0
+    );
 
-    const triCount = topology.triangleCount;
-    const neededFloats = triCount * 3 * 5;
-    if (this.vertexStaging.length !== neededFloats) {
-      this.vertexStaging = new Float32Array(neededFloats);
-    }
-
+    const overallScale = settings.scale / 100;
     const jawFactor = settings.jawScale / 100;
+    const cropFraction = settings.foreheadCrop / 100;
 
     for (let faceIdx = 0; faceIdx < targetFaces.length; faceIdx++) {
-      if (selectedFaceIndex !== 'all' && selectedFaceIndex !== faceIdx) continue;
+      const binding = faceBindings[faceIdx];
+      if (!binding) continue;
+
+      const sourceTex = this.sourceTextures.get(binding.sourceId);
+      if (!sourceTex) continue;
+
       const dstLandmarks = targetFaces[faceIdx];
       if (!dstLandmarks || dstLandmarks.length < 468) continue;
+
+      const { sourceLandmarks, topology, srcColorStats } = binding;
+      const triCount = topology.triangleCount;
+      const neededFloats = triCount * 3 * 7;
+      if (this.vertexStaging.length !== neededFloats) {
+        this.vertexStaging = new Float32Array(neededFloats);
+      }
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, sourceTex);
+      gl.uniform1i(gl.getUniformLocation(this.faceProgram, 'u_sourceTex'), 0);
+
+      gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_srcMean'), srcColorStats.mean);
+      gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_srcStd'), srcColorStats.std);
 
       const dstStats = dstColorStatsList[faceIdx] || srcColorStats;
       gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_dstMean'), dstStats.mean);
       gl.uniform3fv(gl.getUniformLocation(this.faceProgram, 'u_dstStd'), dstStats.std);
 
-      // Compute face center for subtle outer jaw scaling
       let cx = 0;
       let cy = 0;
+      let minX = 1;
+      let maxX = 0;
+      let minY = 1;
+      let maxY = 0;
+
       for (let i = 0; i < 468; i++) {
-        cx += dstLandmarks[i].x;
-        cy += dstLandmarks[i].y;
+        const lm = dstLandmarks[i];
+        cx += lm.x;
+        cy += lm.y;
+        if (lm.x < minX) minX = lm.x;
+        if (lm.x > maxX) maxX = lm.x;
+        if (lm.y < minY) minY = lm.y;
+        if (lm.y > maxY) maxY = lm.y;
       }
       cx /= 468;
       cy /= 468;
 
-      const mouthOpenRatio = computeMouthOpenRatio(dstLandmarks);
-      const cutMouth = settings.preserveInnerMouth && mouthOpenRatio > 0.022;
+      const faceW = Math.max(0.01, maxX - minX);
+      const faceH = Math.max(0.01, maxY - minY);
+      const shiftX = (settings.offsetX / 100) * faceW;
+      const shiftY = (settings.offsetY / 100) * faceH;
+
+      // Scale illumination separation kernel proportionally to the target & source face size
+      gl.uniform2f(
+        gl.getUniformLocation(this.faceProgram, 'u_faceBlurUv'),
+        Math.max(0.008, faceW * 0.085),
+        Math.max(0.008, faceH * 0.075)
+      );
+      gl.uniform2f(
+        gl.getUniformLocation(this.faceProgram, 'u_srcBlurUv'),
+        0.032,
+        0.032
+      );
+
+      const expr = computeFaceExpressionState(dstLandmarks);
+      const mouthCutFactor = settings.preserveInnerMouth
+        ? Math.min(1, Math.max(0, (expr.mouthOpenRatio - 0.014) / 0.032))
+        : 0;
+      const eyeBlinkBlend = exprAmount * (0.14 + 0.64 * expr.blinkFactor);
+
+      gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_mouthOpenCut'), mouthCutFactor);
+      gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_eyeBlinkBlend'), eyeBlinkBlend);
 
       let ptr = 0;
       const tris = topology.triangles;
       const mouthFlags = topology.innerMouthFlags;
       const alphas = topology.baseEdgeAlphas;
       const outerMask = topology.outerRingMask;
+      const mouthWeights = topology.innerMouthVertexWeights;
+      const eyeWeights = topology.eyeRegionWeights;
 
       for (let t = 0; t < triCount; t++) {
-        const isMouthTri = cutMouth && mouthFlags[t] === 1;
+        const isMouthTri = settings.preserveInnerMouth && mouthFlags[t] === 1 && mouthCutFactor > 0.12;
         for (let k = 0; k < 3; k++) {
           const vIdx = tris[t * 3 + k];
           const srcLm = sourceLandmarks[vIdx];
           const dstLm = dstLandmarks[vIdx];
 
-          let dx = dstLm.x;
-          let dy = dstLm.y;
+          let dx = cx + (dstLm.x - cx) * overallScale + shiftX;
+          let dy = cy + (dstLm.y - cy) * overallScale + shiftY;
+
           if (jawFactor !== 1 && outerMask[vIdx]) {
-            dx = cx + (dx - cx) * jawFactor;
-            dy = cy + (dy - cy) * jawFactor;
+            const centerX = cx + shiftX;
+            const centerY = cy + shiftY;
+            dx = centerX + (dx - centerX) * jawFactor;
+            dy = centerY + (dy - centerY) * jawFactor;
           }
 
-          // Convert normalized [0..1] top-left coords to WebGL clip space [-1..1] bottom-left
+          let edgeAlpha = alphas[vIdx];
+          const mWeight = isMouthTri ? Math.max(0.85, mouthWeights?.[vIdx] ?? 1) : (mouthWeights?.[vIdx] ?? 0);
+          const eWeight = eyeWeights?.[vIdx] ?? 0;
+
+          if (cropFraction > 0.01 && edgeAlpha > 0) {
+            const relY = (dstLm.y - minY) / faceH;
+            if (relY < cropFraction) {
+              const cropFactor = Math.max(0, relY / cropFraction);
+              edgeAlpha *= cropFactor * cropFactor;
+            }
+          }
+
           this.vertexStaging[ptr++] = dx * 2 - 1;
           this.vertexStaging[ptr++] = 1 - dy * 2;
           this.vertexStaging[ptr++] = srcLm.x;
           this.vertexStaging[ptr++] = srcLm.y;
-          this.vertexStaging[ptr++] = isMouthTri ? 0.0 : alphas[vIdx];
+          this.vertexStaging[ptr++] = edgeAlpha;
+          this.vertexStaging[ptr++] = mWeight;
+          this.vertexStaging[ptr++] = eWeight;
         }
       }
 
@@ -382,7 +596,11 @@ export class WebGLFaceSwapRenderer {
   public dispose(): void {
     const gl = this.gl;
     gl.deleteTexture(this.targetTexture);
-    gl.deleteTexture(this.sourceTexture);
+    for (const tex of this.sourceTextures.values()) {
+      gl.deleteTexture(tex);
+    }
+    this.sourceTextures.clear();
+    gl.deleteTexture(this.maskTexture);
     gl.deleteBuffer(this.faceBuffer);
     gl.deleteVertexArray(this.faceVao);
     gl.deleteVertexArray(this.bgVao);
@@ -391,29 +609,26 @@ export class WebGLFaceSwapRenderer {
   }
 }
 
-/**
- * Draws crisp hairline Delaunay triangulation mesh overlay onto a 2D canvas for visual tracking inspection.
- */
 export function drawMeshOverlay(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   targetFaces: NormalizedLandmark[][],
-  topology: FaceMeshTopology | null,
-  selectedFaceIndex: number | 'all'
+  faceBindings: Array<FaceSlotBinding | null>,
+  fallbackTopology: FaceMeshTopology | null
 ): void {
-  ctx.clearRect(0, 0, width, height);
-  if (!topology || targetFaces.length === 0) return;
+  if (targetFaces.length === 0) return;
 
   ctx.save();
   ctx.lineWidth = 0.8;
 
   for (let faceIdx = 0; faceIdx < targetFaces.length; faceIdx++) {
-    const isSelected = selectedFaceIndex === 'all' || selectedFaceIndex === faceIdx;
+    const binding = faceBindings[faceIdx];
+    const topology = binding?.topology || fallbackTopology;
     const landmarks = targetFaces[faceIdx];
-    if (!landmarks || landmarks.length < 468) continue;
+    if (!topology || !landmarks || landmarks.length < 468) continue;
 
-    ctx.strokeStyle = isSelected ? 'rgba(59, 130, 246, 0.52)' : 'rgba(148, 163, 184, 0.25)';
+    ctx.strokeStyle = binding ? 'rgba(59, 130, 246, 0.55)' : 'rgba(148, 163, 184, 0.25)';
     ctx.beginPath();
 
     const tris = topology.triangles;
@@ -428,11 +643,14 @@ export function drawMeshOverlay(
     }
     ctx.stroke();
 
-    // Label face slot index cleanly near forehead
     const topLm = landmarks[10];
-    ctx.font = '500 12px "JetBrains Mono", monospace';
-    ctx.fillStyle = isSelected ? '#60a5fa' : '#94a3b8';
-    ctx.fillText(`Face #${faceIdx + 1}`, topLm.x * width - 24, Math.max(16, topLm.y * height - 14));
+    ctx.font = '500 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = binding ? '#60a5fa' : '#94a3b8';
+    ctx.fillText(
+      binding ? `Face #${faceIdx + 1}` : `Face #${faceIdx + 1} (Original)`,
+      topLm.x * width - 26,
+      Math.max(16, topLm.y * height - 14)
+    );
   }
 
   ctx.restore();

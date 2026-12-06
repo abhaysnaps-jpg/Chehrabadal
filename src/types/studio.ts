@@ -1,35 +1,62 @@
+import type { ColorStats } from '../engine/colorMatcher';
+import type { FaceMeshTopology } from '../engine/faceMeshTopology';
+
 export type ViewMode = 'swapped' | 'split' | 'original' | 'mesh';
 
 export type ExportSpeedMode = 'audio-synced' | 'frame-accurate';
 
 export type TemporalFilterMode = 'one-euro' | 'bidirectional' | 'off';
 
+export type BrushMode = 'exclude' | 'restore';
+
+export interface MaskBrushSettings {
+  active: boolean;
+  mode: BrushMode;
+  size: number; // 8 to 72 px
+  softness: number; // 0 to 100 %
+  showOverlay: boolean;
+}
+
+export const DEFAULT_MASK_BRUSH: MaskBrushSettings = {
+  active: false,
+  mode: 'exclude',
+  size: 28,
+  softness: 65,
+  showOverlay: true,
+};
+
 export interface TemporalPostProcessSettings {
   enabled: boolean;
   filterMode: TemporalFilterMode;
-  jitterSuppression: number; // 0 to 100 (controls minCutoff & window weight)
-  motionResponsiveness: number; // 0 to 100 (controls One-Euro beta speed coef)
-  colorStabilization: number; // 0 to 100 (temporal exposure/RGB smoothing)
-  dropFrameHold: number; // 0 to 5 frames held on brief detection dropouts
-  outlierRejection: boolean; // clamps single-frame landmark spikes
+  jitterSuppression: number;
+  motionResponsiveness: number;
+  colorStabilization: number;
+  dropFrameHold: number;
+  outlierRejection: boolean;
 }
 
 export interface ArchitectureSettings {
-  parallelWorkers: number; // 1 to 4 concurrent decode/inference pipelines
-  batchSize: number; // 4 to 16 frames per parallel lookahead batch
-  enableModelCache: boolean; // IndexedDB binary model + topology caching
-  enableFrameCache: boolean; // LRU timeline landmark caching
+  parallelWorkers: number;
+  batchSize: number;
+  enableModelCache: boolean;
+  enableFrameCache: boolean;
 }
 
 export interface SwapSettings {
-  opacity: number; // 0 to 100
-  feather: number; // 0 to 100
-  colorMatch: number; // 0 to 100
-  brightness: number; // -30 to 30
-  warmth: number; // -30 to 30
-  jawScale: number; // 90 to 110 (%)
+  opacity: number;
+  feather: number;
+  colorMatch: number;
+  lightingMatch: number;
+  expressionTransfer: number;
+  brightness: number;
+  warmth: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  foreheadCrop: number;
+  jawScale: number;
   preserveInnerMouth: boolean;
-  temporalSmoothing: number; // legacy quick-access sync (0 to 100)
+  temporalSmoothing: number;
   postProcess: TemporalPostProcessSettings;
   architecture: ArchitectureSettings;
 }
@@ -55,8 +82,14 @@ export const DEFAULT_SWAP_SETTINGS: SwapSettings = {
   opacity: 96,
   feather: 68,
   colorMatch: 82,
+  lightingMatch: 78,
+  expressionTransfer: 82,
   brightness: 0,
   warmth: 0,
+  scale: 100,
+  offsetX: 0,
+  offsetY: 0,
+  foreheadCrop: 12,
   jawScale: 100,
   preserveInnerMouth: true,
   temporalSmoothing: 68,
@@ -71,11 +104,44 @@ export interface FacePreset {
   imageUrl: string;
 }
 
+export interface LoadedSourceIdentity {
+  id: string;
+  name: string;
+  url: string;
+  image: HTMLImageElement;
+  landmarks: NormalizedLandmark[];
+  topology: FaceMeshTopology;
+  colorStats: ColorStats;
+}
+
+export interface FaceSlotBinding {
+  sourceId: string;
+  sourceLandmarks: NormalizedLandmark[];
+  topology: FaceMeshTopology;
+  srcColorStats: ColorStats;
+}
+
+export type FaceSlotMap = Record<number, string | null>;
+
+export interface AlignmentMetrics {
+  slotIndex: number;
+  sourceName: string;
+  deltaXPx: number;
+  deltaYPx: number;
+  eyeRatio: number;
+  rollDeg: number;
+  jawRatio: number;
+  recommendedOffsetX: number;
+  recommendedOffsetY: number;
+  recommendedScale: number;
+}
+
 export interface VideoSourceInfo {
   name: string;
   url: string;
   isLiveCamera: boolean;
   isSample: boolean;
+  isStillImage?: boolean;
   duration: number;
   width: number;
   height: number;

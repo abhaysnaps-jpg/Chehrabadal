@@ -13,6 +13,15 @@ export const INNER_MOUTH_INDICES: number[] = [
   308, 324, 318, 402, 317, 14, 87, 178, 88, 95,
 ];
 
+// Eye opening contour landmarks for blink/gaze adaptation
+export const LEFT_EYE_INDICES: number[] = [
+  33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+];
+
+export const RIGHT_EYE_INDICES: number[] = [
+  362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398,
+];
+
 // Upper & lower inner lip center indices to measure mouth openness
 export const UPPER_INNER_LIP_IDX = 13;
 export const LOWER_INNER_LIP_IDX = 14;

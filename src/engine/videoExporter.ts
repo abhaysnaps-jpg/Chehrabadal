@@ -1,12 +1,14 @@
 import type {
   ExportConfig,
   ExportProgressState,
+  FaceSlotBinding,
+  FaceSlotMap,
+  LoadedSourceIdentity,
   NormalizedLandmark,
   SwapSettings,
 } from '../types/studio';
 import { SkinColorSampler, type ColorStats } from './colorMatcher';
 import { faceLandmarkerService } from './faceLandmarkerService';
-import type { FaceMeshTopology } from './faceMeshTopology';
 import { modelCache } from './modelCache';
 import {
   smoothBatchBidirectional,
@@ -100,6 +102,34 @@ interface DecodedBatchFrame {
   fromCache: boolean;
 }
 
+function buildBindingsForCount(
+  count: number,
+  sourceRegistry: Record<string, LoadedSourceIdentity>,
+  faceSlotMap: FaceSlotMap,
+  fallbackSourceId: string | null
+): Array<FaceSlotBinding | null> {
+  const bindings: Array<FaceSlotBinding | null> = [];
+  for (let i = 0; i < count; i++) {
+    const mappedId = i in faceSlotMap ? faceSlotMap[i] : fallbackSourceId;
+    if (!mappedId) {
+      bindings.push(null);
+      continue;
+    }
+    const src = sourceRegistry[mappedId];
+    if (!src) {
+      bindings.push(null);
+      continue;
+    }
+    bindings.push({
+      sourceId: src.id,
+      sourceLandmarks: src.landmarks,
+      topology: src.topology,
+      srcColorStats: src.colorStats,
+    });
+  }
+  return bindings;
+}
+
 export function startUnlimitedVideoExport(params: {
   videoUrl: string;
   sourceName: string;
@@ -107,11 +137,11 @@ export function startUnlimitedVideoExport(params: {
   sourceHeight: number;
   sourceDuration: number;
   hasAudio: boolean;
-  sourceImage: HTMLImageElement;
-  sourceLandmarks: NormalizedLandmark[];
-  topology: FaceMeshTopology;
-  srcColorStats: ColorStats;
-  selectedFaceIndex: number | 'all';
+  sourceRegistry: Record<string, LoadedSourceIdentity>;
+  faceSlotMap: FaceSlotMap;
+  fallbackSourceId: string | null;
+  maskCanvas?: HTMLCanvasElement;
+  maskVersion?: number;
   settings: SwapSettings;
   config: ExportConfig;
   onProgress: (state: ExportProgressState) => void;
@@ -123,11 +153,11 @@ export function startUnlimitedVideoExport(params: {
     sourceHeight,
     sourceDuration,
     hasAudio,
-    sourceImage,
-    sourceLandmarks,
-    topology,
-    srcColorStats,
-    selectedFaceIndex,
+    sourceRegistry,
+    faceSlotMap,
+    fallbackSourceId,
+    maskCanvas,
+    maskVersion = 1,
     settings,
     config,
     onProgress,
@@ -196,7 +226,14 @@ export function startUnlimitedVideoExport(params: {
 
       renderer = new WebGLFaceSwapRenderer(canvas);
       renderer.resize(width, height);
-      renderer.setSourceImage(sourceImage);
+
+      // Register all source face textures used across multi-face slots
+      for (const src of Object.values(sourceRegistry)) {
+        renderer.registerSourceImage(src.id, src.image);
+      }
+      if (maskCanvas) {
+        renderer.syncMaskCanvas(maskCanvas, maskVersion);
+      }
 
       const postProcessor = new TemporalPostProcessor();
       const isManualFrameStep = config.speedMode === 'frame-accurate';
@@ -258,7 +295,6 @@ export function startUnlimitedVideoExport(params: {
       recorder.start(1000);
 
       if (isManualFrameStep) {
-        // Parallel Multi-Decoder + Cached Model Pool + Bidirectional Temporal Post-Processing
         parallelDecoders = await Promise.all(
           Array.from({ length: workerCount }, () => createLoadedDecoderVideo(videoUrl))
         );
@@ -285,7 +321,6 @@ export function startUnlimitedVideoExport(params: {
             continue;
           }
 
-          // Build timestamps for this parallel batch
           const batchTimestamps: number[] = [];
           for (let b = 0; b < batchSize && cursorTime <= endTime; b++) {
             batchTimestamps.push(cursorTime);
@@ -294,7 +329,6 @@ export function startUnlimitedVideoExport(params: {
 
           if (batchTimestamps.length === 0) break;
 
-          // Distribute batch frames round-robin across parallel decoder workers
           const results: Array<DecodedBatchFrame | null> = new Array(batchTimestamps.length).fill(null);
 
           await Promise.all(
@@ -343,7 +377,6 @@ export function startUnlimitedVideoExport(params: {
           const orderedFrames = results.filter((r): r is DecodedBatchFrame => r !== null);
           if (orderedFrames.length === 0) continue;
 
-          // Post-process batch with bidirectional Gaussian smoothing if configured
           let batchFaces = orderedFrames.map((f) => f.faces);
           let batchColors = orderedFrames.map((f) => f.colorStats);
 
@@ -353,7 +386,6 @@ export function startUnlimitedVideoExport(params: {
             batchColors = smoothed.smoothedBatchColors;
           }
 
-          // Render stabilized frames in strict chronological order to WebGL2 -> MediaRecorder
           for (let i = 0; i < orderedFrames.length; i++) {
             const frame = orderedFrames[i];
             if (frame.fromCache) cacheHits++;
@@ -363,25 +395,32 @@ export function startUnlimitedVideoExport(params: {
               continue;
             }
 
-            // Apply stateful One-Euro + drop-frame hold + cross-batch temporal continuity
             const stabilized = postProcessor.processFrame({
               detectedFaces: batchFaces[i],
               rawColorStats: batchColors[i],
               timestampSec: frame.time,
               settings:
                 postProcess.filterMode === 'bidirectional'
-                  ? { ...postProcess, filterMode: 'one-euro', jitterSuppression: Math.min(45, postProcess.jitterSuppression) }
+                  ? {
+                      ...postProcess,
+                      filterMode: 'one-euro',
+                      jitterSuppression: Math.min(45, postProcess.jitterSuppression),
+                    }
                   : postProcess,
             });
 
+            const bindings = buildBindingsForCount(
+              stabilized.faces.length,
+              sourceRegistry,
+              faceSlotMap,
+              fallbackSourceId
+            );
+
             renderer.renderFrame({
               video: frame.bitmap,
-              sourceLandmarks,
-              topology,
               targetFaces: stabilized.faces,
-              selectedFaceIndex,
+              faceBindings: bindings,
               settings,
-              srcColorStats,
               dstColorStatsList: stabilized.colorStats,
               viewMode: 'swapped',
               splitRatio: -1,
@@ -417,7 +456,6 @@ export function startUnlimitedVideoExport(params: {
           await new Promise((r) => setTimeout(r, 4));
         }
       } else if (exportVideo) {
-        // Audio-Synced Streaming Pipeline with Temporal Smoothing Post-Processing
         const colorSampler = new SkinColorSampler();
         await seekVideoTo(exportVideo, startTime);
 
@@ -483,14 +521,18 @@ export function startUnlimitedVideoExport(params: {
               settings: postProcess,
             });
 
+            const bindings = buildBindingsForCount(
+              stabilized.faces.length,
+              sourceRegistry,
+              faceSlotMap,
+              fallbackSourceId
+            );
+
             renderer.renderFrame({
               video: exportVideo,
-              sourceLandmarks,
-              topology,
               targetFaces: stabilized.faces,
-              selectedFaceIndex,
+              faceBindings: bindings,
               settings,
-              srcColorStats,
               dstColorStatsList: stabilized.colorStats,
               viewMode: 'swapped',
               splitRatio: -1,

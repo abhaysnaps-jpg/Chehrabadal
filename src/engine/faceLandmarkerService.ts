@@ -9,6 +9,33 @@ class FaceLandmarkerService {
   private initPromise: Promise<void> | null = null;
   private poolInitPromise: Promise<void> | null = null;
   private lastVideoTimestampMs = -1;
+  private activeDelegate: 'GPU' | 'CPU' = 'GPU';
+  private fallbackInProgress: Promise<void> | null = null;
+
+  // Scratch canvas fallback for devices where direct HTMLVideoElement GPU upload fails
+  private scratchCanvas: HTMLCanvasElement | null = null;
+  private scratchCtx: CanvasRenderingContext2D | null = null;
+
+  private async buildLandmarker(
+    vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
+    modelBuffer: Uint8Array,
+    runningMode: 'IMAGE' | 'VIDEO',
+    delegate: 'GPU' | 'CPU'
+  ): Promise<FaceLandmarker> {
+    return FaceLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetBuffer: new Uint8Array(modelBuffer).slice(),
+        delegate,
+      },
+      runningMode,
+      numFaces: 4,
+      minFaceDetectionConfidence: 0.4,
+      minFacePresenceConfidence: 0.4,
+      minTrackingConfidence: 0.4,
+      outputFaceBlendshapes: false,
+      outputFacialTransformationMatrixes: false,
+    });
+  }
 
   public async ensureInitialized(useModelCache = true): Promise<void> {
     if (this.imageLandmarker && this.videoLandmarker) return;
@@ -20,41 +47,22 @@ class FaceLandmarkerService {
         modelCache.getFaceLandmarkerModelBuffer(useModelCache),
       ]);
 
-      const createLandmarker = async (
-        runningMode: 'IMAGE' | 'VIDEO',
-        numFaces: number,
-        delegate: 'GPU' | 'CPU'
-      ) => {
-        return FaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            // Pass a fresh copy of the cached model buffer so zero extra network fetches occur
-            modelAssetBuffer: new Uint8Array(modelBuffer),
-            delegate,
-          },
-          runningMode,
-          numFaces,
-          minFaceDetectionConfidence: 0.45,
-          minFacePresenceConfidence: 0.45,
-          minTrackingConfidence: 0.45,
-          outputFaceBlendshapes: false,
-          outputFacialTransformationMatrixes: false,
-        });
-      };
-
       try {
         const [imgLm, vidLm] = await Promise.all([
-          createLandmarker('IMAGE', 4, 'GPU'),
-          createLandmarker('VIDEO', 4, 'GPU'),
+          this.buildLandmarker(vision, modelBuffer, 'IMAGE', 'GPU'),
+          this.buildLandmarker(vision, modelBuffer, 'VIDEO', 'GPU'),
         ]);
         this.imageLandmarker = imgLm;
         this.videoLandmarker = vidLm;
+        this.activeDelegate = 'GPU';
       } catch {
         const [imgLm, vidLm] = await Promise.all([
-          createLandmarker('IMAGE', 4, 'CPU'),
-          createLandmarker('VIDEO', 4, 'CPU'),
+          this.buildLandmarker(vision, modelBuffer, 'IMAGE', 'CPU'),
+          this.buildLandmarker(vision, modelBuffer, 'VIDEO', 'CPU'),
         ]);
         this.imageLandmarker = imgLm;
         this.videoLandmarker = vidLm;
+        this.activeDelegate = 'CPU';
       }
 
       if (this.imageLandmarker) {
@@ -63,6 +71,54 @@ class FaceLandmarkerService {
     })();
 
     return this.initPromise;
+  }
+
+  private async switchToCpuFallback(): Promise<void> {
+    if (this.activeDelegate === 'CPU') return;
+    if (this.fallbackInProgress) return this.fallbackInProgress;
+
+    this.fallbackInProgress = (async () => {
+      try {
+        const [vision, modelBuffer] = await Promise.all([
+          FilesetResolver.forVisionTasks('/mediapipe/wasm'),
+          modelCache.getFaceLandmarkerModelBuffer(true),
+        ]);
+        const [imgLm, vidLm] = await Promise.all([
+          this.buildLandmarker(vision, modelBuffer, 'IMAGE', 'CPU'),
+          this.buildLandmarker(vision, modelBuffer, 'VIDEO', 'CPU'),
+        ]);
+        this.imageLandmarker?.close();
+        this.videoLandmarker?.close();
+        this.imageLandmarker = imgLm;
+        this.videoLandmarker = vidLm;
+        this.activeDelegate = 'CPU';
+        this.lastVideoTimestampMs = -1;
+        this.workerPool = [imgLm];
+      } finally {
+        this.fallbackInProgress = null;
+      }
+    })();
+
+    return this.fallbackInProgress;
+  }
+
+  private drawVideoToScratch(video: HTMLVideoElement): HTMLCanvasElement | null {
+    if (!this.scratchCanvas) {
+      this.scratchCanvas = document.createElement('canvas');
+      this.scratchCtx = this.scratchCanvas.getContext('2d');
+    }
+    if (!this.scratchCanvas || !this.scratchCtx) return null;
+
+    // Cap detection scratch resolution at 640px wide for fast, reliable inference
+    const scale = Math.min(1, 640 / Math.max(1, video.videoWidth));
+    const w = Math.max(2, Math.round(video.videoWidth * scale));
+    const h = Math.max(2, Math.round(video.videoHeight * scale));
+    if (this.scratchCanvas.width !== w || this.scratchCanvas.height !== h) {
+      this.scratchCanvas.width = w;
+      this.scratchCanvas.height = h;
+    }
+    this.scratchCtx.drawImage(video, 0, 0, w, h);
+    return this.scratchCanvas;
   }
 
   /**
@@ -91,30 +147,15 @@ class FaceLandmarkerService {
 
       while (this.workerPool.length < desired) {
         try {
-          const instance = await FaceLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetBuffer: new Uint8Array(modelBuffer),
-              delegate: 'GPU',
-            },
-            runningMode: 'IMAGE',
-            numFaces: 4,
-            minFaceDetectionConfidence: 0.45,
-            minFacePresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45,
-          });
+          const instance = await this.buildLandmarker(
+            vision,
+            modelBuffer,
+            'IMAGE',
+            this.activeDelegate
+          );
           this.workerPool.push(instance);
         } catch {
-          const instance = await FaceLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetBuffer: new Uint8Array(modelBuffer),
-              delegate: 'CPU',
-            },
-            runningMode: 'IMAGE',
-            numFaces: 4,
-            minFaceDetectionConfidence: 0.45,
-            minFacePresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45,
-          });
+          const instance = await this.buildLandmarker(vision, modelBuffer, 'IMAGE', 'CPU');
           this.workerPool.push(instance);
         }
       }
@@ -127,14 +168,29 @@ class FaceLandmarkerService {
   public async detectSourceFace(
     image: HTMLImageElement | HTMLCanvasElement
   ): Promise<NormalizedLandmark[] | null> {
-    await this.ensureInitialized();
-    if (!this.imageLandmarker) return null;
+    const faces = await this.detectAllFacesInImage(image);
+    return faces.length > 0 ? faces[0] : null;
+  }
 
-    const result = this.imageLandmarker.detect(image);
-    if (!result.faceLandmarks || result.faceLandmarks.length === 0) {
-      return null;
+  public async detectAllFacesInImage(
+    image: HTMLImageElement | HTMLCanvasElement
+  ): Promise<NormalizedLandmark[][]> {
+    await this.ensureInitialized();
+    if (!this.imageLandmarker) return [];
+
+    try {
+      const result = this.imageLandmarker.detect(image);
+      return (result.faceLandmarks || []).map((face) =>
+        face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+      );
+    } catch {
+      await this.switchToCpuFallback();
+      if (!this.imageLandmarker) return [];
+      const result = this.imageLandmarker.detect(image);
+      return (result.faceLandmarks || []).map((face) =>
+        face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+      );
     }
-    return result.faceLandmarks[0].map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }));
   }
 
   public detectTargetFaces(
@@ -153,16 +209,18 @@ class FaceLandmarkerService {
       if (cached) return cached;
     }
 
+    const intTs = Math.floor(timestampMs);
+
     try {
       let faces: NormalizedLandmark[][];
-      if (preferImageMode || timestampMs <= this.lastVideoTimestampMs) {
+      if (preferImageMode || intTs <= this.lastVideoTimestampMs) {
         const result = this.imageLandmarker.detect(video);
         faces = (result.faceLandmarks || []).map((face) =>
           face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
         );
       } else {
-        this.lastVideoTimestampMs = timestampMs;
-        const result = this.videoLandmarker.detectForVideo(video, timestampMs);
+        this.lastVideoTimestampMs = intTs;
+        const result = this.videoLandmarker.detectForVideo(video, intTs);
         faces = (result.faceLandmarks || []).map((face) =>
           face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
         );
@@ -173,6 +231,22 @@ class FaceLandmarkerService {
       }
       return faces;
     } catch {
+      // Fallback via 2D scratch canvas and switch to CPU delegate if GPU video import fails
+      try {
+        const scratch = this.drawVideoToScratch(video);
+        if (scratch && this.imageLandmarker) {
+          const result = this.imageLandmarker.detect(scratch);
+          const faces = (result.faceLandmarks || []).map((face) =>
+            face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+          );
+          if (videoCacheKey && faces.length > 0) {
+            modelCache.setCachedFrameLandmarks(videoCacheKey, video.currentTime, faces);
+          }
+          return faces;
+        }
+      } catch {
+        void this.switchToCpuFallback();
+      }
       return [];
     }
   }
@@ -187,6 +261,19 @@ class FaceLandmarkerService {
         face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
       );
     } catch {
+      if (source instanceof HTMLVideoElement) {
+        const scratch = this.drawVideoToScratch(source);
+        if (scratch) {
+          try {
+            const result = instance.detect(scratch);
+            return (result.faceLandmarks || []).map((face) =>
+              face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+            );
+          } catch {
+            return [];
+          }
+        }
+      }
       return [];
     }
   }

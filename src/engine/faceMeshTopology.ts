@@ -5,7 +5,9 @@ import {
   FACE_OVAL_INDICES,
   FOREHEAD_TOP_IDX,
   INNER_MOUTH_INDICES,
+  LEFT_EYE_INDICES,
   LOWER_INNER_LIP_IDX,
+  RIGHT_EYE_INDICES,
   UPPER_INNER_LIP_IDX,
 } from './faceConstants';
 
@@ -20,6 +22,17 @@ export interface FaceMeshTopology {
   baseEdgeAlphas: Float32Array;
   /** Set of outer face oval landmark indices for optional jaw scaling */
   outerRingMask: Uint8Array;
+  /** Per-landmark inner mouth feather weight (0..1) for smooth lip/teeth transitions */
+  innerMouthVertexWeights: Float32Array;
+  /** Per-landmark eye opening weight (0..1) for natural blink & gaze adaptation */
+  eyeRegionWeights: Float32Array;
+}
+
+export interface FaceExpressionState {
+  mouthOpenRatio: number;
+  leftEyeOpenness: number;
+  rightEyeOpenness: number;
+  blinkFactor: number;
 }
 
 function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
@@ -39,7 +52,7 @@ function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: num
 
 /**
  * Builds deterministic Delaunay triangulation on the 468 source face landmarks,
- * trims triangles outside the FACE_OVAL boundary, marks inner mouth triangles,
+ * trims triangles outside the FACE_OVAL boundary, marks inner mouth & eye weights,
  * and computes BFS topological distance from FACE_OVAL for smooth edge feathering.
  */
 export function buildFaceMeshTopology(
@@ -64,6 +77,16 @@ export function buildFaceMeshTopology(
   }));
 
   const mouthPoly = INNER_MOUTH_INDICES.map((idx) => ({
+    x: sourceLandmarks[idx].x * imageWidth,
+    y: sourceLandmarks[idx].y * imageHeight,
+  }));
+
+  const leftEyePoly = LEFT_EYE_INDICES.map((idx) => ({
+    x: sourceLandmarks[idx].x * imageWidth,
+    y: sourceLandmarks[idx].y * imageHeight,
+  }));
+
+  const rightEyePoly = RIGHT_EYE_INDICES.map((idx) => ({
     x: sourceLandmarks[idx].x * imageWidth,
     y: sourceLandmarks[idx].y * imageHeight,
   }));
@@ -128,11 +151,45 @@ export function buildFaceMeshTopology(
     if (d <= 0) {
       baseEdgeAlphas[i] = 0.0;
     } else if (d === 1) {
-      baseEdgeAlphas[i] = 0.42;
+      baseEdgeAlphas[i] = 0.32;
     } else if (d === 2) {
-      baseEdgeAlphas[i] = 0.82;
+      baseEdgeAlphas[i] = 0.72;
+    } else if (d === 3) {
+      baseEdgeAlphas[i] = 0.94;
     } else {
       baseEdgeAlphas[i] = 1.0;
+    }
+  }
+
+  // Per-vertex inner mouth & eye opening weights for expression blending
+  const innerMouthVertexWeights = new Float32Array(numPoints);
+  for (const idx of INNER_MOUTH_INDICES) {
+    if (idx < numPoints) innerMouthVertexWeights[idx] = 0.9;
+  }
+  for (let i = 0; i < numPoints; i++) {
+    if (innerMouthVertexWeights[i] === 0) {
+      const px = coords[i * 2];
+      const py = coords[i * 2 + 1];
+      if (pointInPolygon(px, py, mouthPoly)) {
+        innerMouthVertexWeights[i] = 1.0;
+      }
+    }
+  }
+
+  const eyeRegionWeights = new Float32Array(numPoints);
+  for (const idx of LEFT_EYE_INDICES) {
+    if (idx < numPoints) eyeRegionWeights[idx] = 0.85;
+  }
+  for (const idx of RIGHT_EYE_INDICES) {
+    if (idx < numPoints) eyeRegionWeights[idx] = 0.85;
+  }
+  for (let i = 0; i < numPoints; i++) {
+    if (eyeRegionWeights[i] === 0) {
+      const px = coords[i * 2];
+      const py = coords[i * 2 + 1];
+      if (pointInPolygon(px, py, leftEyePoly) || pointInPolygon(px, py, rightEyePoly)) {
+        eyeRegionWeights[i] = 1.0;
+      }
     }
   }
 
@@ -142,6 +199,8 @@ export function buildFaceMeshTopology(
     innerMouthFlags: new Uint8Array(validMouthFlags),
     baseEdgeAlphas,
     outerRingMask,
+    innerMouthVertexWeights,
+    eyeRegionWeights,
   };
 }
 
@@ -159,4 +218,50 @@ export function computeMouthOpenRatio(landmarks: NormalizedLandmark[]): number {
   if (faceHeight < 1e-5) return 0;
   const mouthGap = Math.hypot(lower.x - upper.x, lower.y - upper.y);
   return mouthGap / faceHeight;
+}
+
+/**
+ * Computes live target eye openness and mouth opening state so the WebGL2 shader
+ * can seamlessly adapt blinks, squints, and speech to the target face.
+ */
+export function computeFaceExpressionState(
+  landmarks: NormalizedLandmark[]
+): FaceExpressionState {
+  if (landmarks.length < 468) {
+    return {
+      mouthOpenRatio: 0,
+      leftEyeOpenness: 1,
+      rightEyeOpenness: 1,
+      blinkFactor: 0,
+    };
+  }
+
+  const mouthOpenRatio = computeMouthOpenRatio(landmarks);
+
+  const lWidth = Math.max(
+    1e-4,
+    Math.hypot(landmarks[133].x - landmarks[33].x, landmarks[133].y - landmarks[33].y)
+  );
+  const lHeight = Math.hypot(landmarks[145].x - landmarks[159].x, landmarks[145].y - landmarks[159].y);
+  const leftAspect = lHeight / lWidth;
+
+  const rWidth = Math.max(
+    1e-4,
+    Math.hypot(landmarks[263].x - landmarks[362].x, landmarks[263].y - landmarks[362].y)
+  );
+  const rHeight = Math.hypot(landmarks[374].x - landmarks[386].x, landmarks[374].y - landmarks[386].y);
+  const rightAspect = rHeight / rWidth;
+
+  // Typical open eye aspect is ~0.24 - 0.36; closed blink is <= 0.14
+  const leftEyeOpenness = Math.min(1, Math.max(0, (leftAspect - 0.11) / 0.17));
+  const rightEyeOpenness = Math.min(1, Math.max(0, (rightAspect - 0.11) / 0.17));
+  const minEyeOpen = Math.min(leftEyeOpenness, rightEyeOpenness);
+  const blinkFactor = 1 - minEyeOpen;
+
+  return {
+    mouthOpenRatio,
+    leftEyeOpenness,
+    rightEyeOpenness,
+    blinkFactor,
+  };
 }

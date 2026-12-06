@@ -3,16 +3,28 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
+  Eraser,
+  Eye,
   Film,
+  Paintbrush,
   Pause,
   Play,
+  RotateCcw,
+  Sparkles,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { SAMPLE_TARGET_STILL_URL } from '../engine/faceConstants';
 import { formatTimecode } from '../engine/timeFormat';
-import type { ExportConfig, VideoSourceInfo, ViewMode } from '../types/studio';
+import type {
+  AlignmentMetrics,
+  ExportConfig,
+  MaskBrushSettings,
+  VideoSourceInfo,
+  ViewMode,
+} from '../types/studio';
 
 interface PreviewViewportProps {
   videoInfo: VideoSourceInfo | null;
@@ -26,10 +38,19 @@ interface PreviewViewportProps {
   detectedFacesCount: number;
   isLoadingSample: boolean;
   exportConfig: ExportConfig;
+  maskBrush: MaskBrushSettings;
+  maskHasEdits: boolean;
+  showAlignmentAssistant: boolean;
+  alignmentMetrics: AlignmentMetrics | null;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   overlayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   onChangeViewMode: (mode: ViewMode) => void;
   onChangeSplitRatio: (ratio: number) => void;
+  onChangeMaskBrush: (next: MaskBrushSettings) => void;
+  onToggleAlignmentAssistant: () => void;
+  onSnapAlign: () => void;
+  onBrushStroke: (normX: number, normY: number, displayWidth: number) => void;
+  onResetMask: () => void;
   onTogglePlay: () => void;
   onStepFrame: (deltaFrames: number) => void;
   onToggleMute: () => void;
@@ -44,10 +65,10 @@ interface PreviewViewportProps {
 }
 
 const VIEW_MODES: Array<{ id: ViewMode; label: string }> = [
-  { id: 'swapped', label: 'Swapped' },
-  { id: 'split', label: 'Split Wipe' },
+  { id: 'swapped', label: 'Swap' },
+  { id: 'split', label: 'Split' },
   { id: 'original', label: 'Original' },
-  { id: 'mesh', label: 'Mesh Overlay' },
+  { id: 'mesh', label: 'Mesh' },
 ];
 
 export const PreviewViewport: React.FC<PreviewViewportProps> = ({
@@ -62,10 +83,19 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   detectedFacesCount,
   isLoadingSample,
   exportConfig,
+  maskBrush,
+  maskHasEdits,
+  showAlignmentAssistant,
+  alignmentMetrics,
   canvasRef,
   overlayCanvasRef,
   onChangeViewMode,
   onChangeSplitRatio,
+  onChangeMaskBrush,
+  onToggleAlignmentAssistant,
+  onSnapAlign,
+  onBrushStroke,
+  onResetMask,
   onTogglePlay,
   onStepFrame,
   onToggleMute,
@@ -81,6 +111,8 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   const stageRef = useRef<HTMLDivElement>(null);
   const emptyUploadRef = useRef<HTMLInputElement>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
+  const [isBrushing, setIsBrushing] = useState(false);
+  const [brushCursor, setBrushCursor] = useState<{ x: number; y: number } | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   const updateSplitFromPointer = (clientX: number) => {
@@ -91,33 +123,173 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
     onChangeSplitRatio(ratio);
   };
 
+  const paintFromPointer = (clientX: number, clientY: number) => {
+    const el = stageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const normX = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+    const normY = Math.min(1, Math.max(0, (clientY - rect.top) / Math.max(1, rect.height)));
+    onBrushStroke(normX, normY, rect.width);
+  };
+
   const duration = videoInfo?.duration || 0;
-  const isSeekable = Boolean(videoInfo && !videoInfo.isLiveCamera && Number.isFinite(duration) && duration > 0);
+  const isSeekable = Boolean(
+    videoInfo &&
+      !videoInfo.isLiveCamera &&
+      !videoInfo.isStillImage &&
+      Number.isFinite(duration) &&
+      duration > 0
+  );
   const inPercent = isSeekable ? (exportConfig.inTime / duration) * 100 : 0;
   const outPercent = isSeekable ? (exportConfig.outTime / duration) * 100 : 100;
 
   return (
-    <section className="flex-1 min-w-0 flex flex-col bg-[#090b0f] overflow-hidden">
-      {/* Top Viewport Toolbar */}
-      <div className="h-12 px-4 border-b border-white/[0.08] bg-[#0e1117] flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
-          {VIEW_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => onChangeViewMode(m.id)}
-              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === m.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-[#9aa3b2] hover:text-white'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
+    <section className="flex-1 min-w-0 flex flex-col bg-[#07080b] lg:overflow-hidden">
+      {/* Precision Stage Toolbar */}
+      <div className="min-h-11 px-3 sm:px-3.5 py-1.5 border-b border-white/[0.07] bg-[#0c0e12] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* View Mode Segmented Strip */}
+          <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
+            {VIEW_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onChangeViewMode(m.id)}
+                className={`px-2.5 py-1.5 sm:py-1 text-[11px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                  viewMode === m.id
+                    ? 'bg-[#262b38] text-white'
+                    : 'text-[#8b93a2] hover:text-white'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Alignment Assistant Overlay Toggle */}
+          <button
+            type="button"
+            disabled={!videoInfo}
+            onClick={onToggleAlignmentAssistant}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+              showAlignmentAssistant
+                ? 'bg-sky-500/20 border-sky-400/75 text-sky-200'
+                : 'bg-[#151820] border-white/[0.06] text-[#a3abb8] hover:text-white'
+            }`}
+          >
+            <Crosshair className="w-3 h-3" />
+            <span>Align Guide</span>
+          </button>
+
+          {/* Visual Mask Brush Tool */}
+          <button
+            type="button"
+            disabled={!videoInfo}
+            onClick={() =>
+              onChangeMaskBrush({ ...maskBrush, active: !maskBrush.active })
+            }
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+              maskBrush.active
+                ? 'bg-blue-600/20 border-blue-500/80 text-blue-200'
+                : 'bg-[#151820] border-white/[0.06] text-[#a3abb8] hover:text-white'
+            }`}
+          >
+            <Paintbrush className="w-3 h-3" />
+            <span>Mask Brush</span>
+          </button>
+
+          {maskBrush.active && videoInfo && (
+            <div className="flex flex-wrap items-center gap-2 pl-2 border-l border-white/[0.08]">
+              <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
+                <button
+                  type="button"
+                  onClick={() => onChangeMaskBrush({ ...maskBrush, mode: 'exclude' })}
+                  className={`flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded-sm text-[11px] font-medium transition-colors cursor-pointer ${
+                    maskBrush.mode === 'exclude'
+                      ? 'bg-red-500/25 text-red-200'
+                      : 'text-[#8b93a2] hover:text-white'
+                  }`}
+                >
+                  <Eraser className="w-3 h-3" />
+                  <span>Erase Swap</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeMaskBrush({ ...maskBrush, mode: 'restore' })}
+                  className={`px-2 py-1 sm:py-0.5 rounded-sm text-[11px] font-medium transition-colors cursor-pointer ${
+                    maskBrush.mode === 'restore'
+                      ? 'bg-emerald-500/25 text-emerald-200'
+                      : 'text-[#8b93a2] hover:text-white'
+                  }`}
+                >
+                  Restore
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[11px] text-[#9aa3b2]">
+                <span>Size</span>
+                <input
+                  type="range"
+                  aria-label="Brush size"
+                  min={8}
+                  max={72}
+                  value={maskBrush.size}
+                  onChange={(e) =>
+                    onChangeMaskBrush({ ...maskBrush, size: parseInt(e.target.value, 10) })
+                  }
+                  className="studio-slider w-16"
+                />
+                <span className="font-mono text-[#e5e8ee] tabular-nums w-6">{maskBrush.size}</span>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[11px] text-[#9aa3b2]">
+                <span>Soft</span>
+                <input
+                  type="range"
+                  aria-label="Brush softness"
+                  min={0}
+                  max={100}
+                  value={maskBrush.softness}
+                  onChange={(e) =>
+                    onChangeMaskBrush({ ...maskBrush, softness: parseInt(e.target.value, 10) })
+                  }
+                  className="studio-slider w-14"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeMaskBrush({ ...maskBrush, showOverlay: !maskBrush.showOverlay })
+                }
+                title="Toggle red mask preview tint"
+                className={`flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded text-[11px] border transition-colors cursor-pointer ${
+                  maskBrush.showOverlay
+                    ? 'bg-white/[0.08] border-white/[0.18] text-white'
+                    : 'bg-transparent border-white/[0.06] text-[#8b93a2] hover:text-white'
+                }`}
+              >
+                <Eye className="w-3 h-3" />
+                <span>Tint</span>
+              </button>
+
+              {maskHasEdits && (
+                <button
+                  type="button"
+                  onClick={onResetMask}
+                  title="Reset brush mask"
+                  className="flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded text-[11px] text-[#9aa3b2] hover:text-white border border-white/[0.06] hover:border-white/[0.16] transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        <div className="hidden sm:flex items-center gap-2 text-xs font-mono text-[#8b95a5] tabular-nums whitespace-nowrap">
+        {/* Quiet Tabular Telemetry */}
+        <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-[#7e8796] tabular-nums whitespace-nowrap">
           {videoInfo ? (
             <>
               <span>
@@ -131,46 +303,44 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
               <span>{liveFps} fps</span>
             </>
           ) : (
-            <span>Ready for local video</span>
+            <span>Standby</span>
           )}
         </div>
       </div>
 
-      {/* Main Canvas Stage */}
-      <div className="flex-1 relative flex items-center justify-center p-4 overflow-hidden select-none">
+      {/* Main Cinema Stage */}
+      <div className="flex-1 min-h-[260px] sm:min-h-[340px] lg:min-h-0 relative flex items-center justify-center p-2.5 sm:p-4 overflow-hidden select-none">
         {!videoInfo ? (
-          <div className="relative w-full max-w-4xl aspect-video rounded-lg overflow-hidden border border-white/[0.1] bg-[#12161f]">
+          <div className="relative w-full max-w-4xl min-h-[280px] sm:min-h-0 sm:aspect-video rounded-md overflow-hidden border border-white/[0.08] bg-[#101218]">
             {!heroImgFailed ? (
               <img
                 src={SAMPLE_TARGET_STILL_URL}
-                alt="Studio presenter preview scene"
+                alt="Studio presenter preview"
                 referrerPolicy="no-referrer"
                 onError={() => setHeroImgFailed(true)}
-                className="w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-cover"
               />
             ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#161c28] to-[#0d1017]" />
+              <div className="absolute inset-0 w-full h-full bg-gradient-to-br from-[#141720] to-[#0a0b0e]" />
             )}
 
-            {/* Measured contrast scrim */}
-            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/55 to-black/25 flex flex-col justify-end p-6 sm:p-8">
-              <div className="max-w-xl">
+            <div className="relative sm:absolute sm:inset-0 bg-gradient-to-t from-black/95 via-black/65 to-black/30 flex flex-col justify-end p-4 sm:p-8 min-h-[280px] sm:min-h-0">
+              <div className="max-w-lg">
                 <h1
                   className="font-display text-2xl sm:text-3xl font-semibold text-white tracking-tight"
                   style={{ textWrap: 'balance' }}
                 >
-                  Unlimited Video Face Swapping on Local Hardware
+                  Precision Video Face Compositing
                 </h1>
-                <p className="text-sm text-[#cbd2df] mt-2 leading-relaxed">
-                  Swap faces in clips of any duration—from 5 seconds to multi-hour recordings—with
-                  parallel frame decoding, cached landmark tracking, and temporal anti-flicker
-                  smoothing.
+                <p className="text-xs sm:text-sm text-[#c4cad6] mt-2 leading-relaxed">
+                  Local WebGL2 face swapping with multi-face mapping, visual brush masking, live
+                  alignment guides, and temporal anti-flicker smoothing.
                 </p>
 
                 <input
                   ref={emptyUploadRef}
                   type="file"
-                  accept="video/*"
+                  accept="video/*,image/*"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -179,33 +349,33 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                   }}
                 />
 
-                <div className="flex flex-wrap items-center gap-3 mt-5">
+                <div className="flex flex-wrap items-center gap-2.5 mt-5">
                   <button
                     type="button"
                     onClick={() => emptyUploadRef.current?.click()}
-                    className="flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    className="flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#0b0d11] bg-[#f2f4f8] hover:bg-white rounded transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>Upload Video (Any Length)</span>
+                    <span>Open Video or Photo</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={onLoadSampleClip}
                     disabled={isLoadingSample}
-                    className="flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-white/[0.12] hover:bg-white/[0.2] border border-white/[0.18] rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                    className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-black/55 hover:bg-black/75 border border-white/[0.18] rounded transition-colors cursor-pointer whitespace-nowrap disabled:opacity-55"
                   >
                     <Film className="w-3.5 h-3.5" />
-                    <span>{isLoadingSample ? 'Preparing Sample...' : 'Try Sample Studio Clip'}</span>
+                    <span>{isLoadingSample ? 'Preparing Clip...' : 'Try Sample Clip'}</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={onStartLiveCamera}
-                    className="flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#e2e7f0] bg-black/50 hover:bg-black/70 border border-white/[0.16] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#d5dbe6] bg-black/45 hover:bg-black/70 border border-white/[0.14] rounded transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                    <span>Start Live Camera</span>
+                    <span>Live Camera</span>
                   </button>
                 </div>
               </div>
@@ -214,12 +384,37 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
         ) : (
           <div
             ref={stageRef}
-            onPointerMove={(e) => {
-              if (draggingSplit) updateSplitFromPointer(e.clientX);
+            onPointerDown={(e) => {
+              if (maskBrush.active) {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setIsBrushing(true);
+                paintFromPointer(e.clientX, e.clientY);
+              }
             }}
-            onPointerUp={() => setDraggingSplit(false)}
-            onPointerLeave={() => setDraggingSplit(false)}
-            className="relative max-w-full max-h-full flex items-center justify-center rounded-md overflow-hidden border border-white/[0.08] bg-black"
+            onPointerMove={(e) => {
+              const el = stageRef.current;
+              if (el && maskBrush.active) {
+                const rect = el.getBoundingClientRect();
+                setBrushCursor({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+              }
+              if (isBrushing && maskBrush.active) {
+                paintFromPointer(e.clientX, e.clientY);
+              } else if (draggingSplit) {
+                updateSplitFromPointer(e.clientX);
+              }
+            }}
+            onPointerUp={() => {
+              setIsBrushing(false);
+              setDraggingSplit(false);
+            }}
+            onPointerLeave={() => {
+              setIsBrushing(false);
+              setDraggingSplit(false);
+              setBrushCursor(null);
+            }}
+            className={`relative max-w-full max-h-full flex items-center justify-center rounded overflow-hidden border border-white/[0.08] bg-black ${
+              maskBrush.active ? 'cursor-none touch-none' : viewMode === 'split' ? 'touch-none' : ''
+            }`}
             style={{
               aspectRatio: `${videoInfo.width} / ${videoInfo.height}`,
               width: videoInfo.width >= videoInfo.height ? '100%' : 'auto',
@@ -227,27 +422,95 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
               maxHeight: '100%',
             }}
           >
-            <canvas
-              ref={canvasRef}
-              className="w-full h-full block object-contain"
-            />
+            <canvas ref={canvasRef} className="w-full h-full block object-contain" />
             <canvas
               ref={overlayCanvasRef}
               className={`absolute inset-0 w-full h-full pointer-events-none ${
-                viewMode === 'mesh' ? 'opacity-100' : 'opacity-0'
+                viewMode === 'mesh' || showAlignmentAssistant ? 'opacity-100' : 'opacity-0'
               }`}
             />
 
-            {viewMode === 'split' && (
+            {/* Alignment Assistant Live Coordinate HUD */}
+            {showAlignmentAssistant && alignmentMetrics && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute bottom-3 left-3 z-20 bg-[#0b0d12]/88 backdrop-blur-sm border border-white/[0.12] rounded px-3 py-2.5 text-[11px] min-w-[228px]"
+              >
+                <div className="flex items-center justify-between gap-4 pb-1.5 border-b border-white/[0.08]">
+                  <span className="font-medium text-white">
+                    Alignment · Face #{alignmentMetrics.slotIndex + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onSnapAlign}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-sky-200 text-[10px] font-medium transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-2.5 h-2.5" />
+                    <span>Snap Align</span>
+                  </button>
+                </div>
+
+                <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[10px] tabular-nums">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#8b93a2]">ΔX</span>
+                    <span className="text-sky-300">
+                      {alignmentMetrics.deltaXPx >= 0 ? '+' : ''}
+                      {alignmentMetrics.deltaXPx.toFixed(1)} px
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#8b93a2]">ΔY</span>
+                    <span className="text-sky-300">
+                      {alignmentMetrics.deltaYPx >= 0 ? '+' : ''}
+                      {alignmentMetrics.deltaYPx.toFixed(1)} px
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#8b93a2]">Eye Ratio</span>
+                    <span className="text-amber-300">
+                      {alignmentMetrics.eyeRatio.toFixed(2)}×
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#8b93a2]">Roll</span>
+                    <span className="text-[#e5e8ee]">
+                      {alignmentMetrics.rollDeg >= 0 ? '+' : ''}
+                      {alignmentMetrics.rollDeg.toFixed(1)}°
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mt-1.5 pt-1.5 border-t border-white/[0.06] flex items-center gap-3 text-[10px] text-[#8b93a2]">
+                  <span className="text-sky-300">Cyan: Target</span>
+                  <span className="text-amber-300">Amber: Source</span>
+                </div>
+              </div>
+            )}
+
+            {/* Floating Live Brush Cursor */}
+            {maskBrush.active && brushCursor && (
+              <div
+                className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border ${
+                  maskBrush.mode === 'exclude'
+                    ? 'border-red-400 bg-red-500/15'
+                    : 'border-emerald-300 bg-emerald-400/15'
+                }`}
+                style={{
+                  left: `${brushCursor.x}px`,
+                  top: `${brushCursor.y}px`,
+                  width: `${maskBrush.size * 2}px`,
+                  height: `${maskBrush.size * 2}px`,
+                }}
+              />
+            )}
+
+            {/* Interactive Split Wipe Divider */}
+            {viewMode === 'split' && !maskBrush.active && (
               <>
-                <div
-                  className="absolute top-3 left-3 px-2 py-1 text-[11px] font-mono text-white bg-black/65 rounded pointer-events-none"
-                >
+                <div className="absolute top-3 left-3 px-2 py-0.5 text-[10px] font-mono text-white/90 bg-black/65 rounded pointer-events-none">
                   Original
                 </div>
-                <div
-                  className="absolute top-3 right-3 px-2 py-1 text-[11px] font-mono text-white bg-black/65 rounded pointer-events-none"
-                >
+                <div className="absolute top-3 right-3 px-2 py-0.5 text-[10px] font-mono text-white/90 bg-black/65 rounded pointer-events-none">
                   Swapped
                 </div>
                 <div
@@ -258,6 +521,7 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                   aria-valuenow={Math.round(splitRatio * 100)}
                   tabIndex={0}
                   onPointerDown={(e) => {
+                    e.stopPropagation();
                     e.currentTarget.setPointerCapture(e.pointerId);
                     setDraggingSplit(true);
                     updateSplitFromPointer(e.clientX);
@@ -267,10 +531,10 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                     if (e.key === 'ArrowRight') onChangeSplitRatio(Math.min(0.95, splitRatio + 0.03));
                   }}
                   style={{ left: `${splitRatio * 100}%` }}
-                  className="absolute inset-y-0 -translate-x-1/2 w-5 cursor-ew-resize flex items-center justify-center group"
+                  className="absolute inset-y-0 -translate-x-1/2 w-5 cursor-ew-resize flex items-center justify-center"
                 >
-                  <div className="w-0.5 h-full bg-white/90" />
-                  <div className="absolute w-7 h-7 rounded-full bg-[#11151d] border border-white/80 flex items-center justify-center text-[10px] font-mono text-white">
+                  <div className="w-px h-full bg-white/85" />
+                  <div className="absolute w-6 h-6 rounded-full bg-[#0e1015] border border-white/80 flex items-center justify-center text-[10px] font-mono text-white">
                     ↔
                   </div>
                 </div>
@@ -280,20 +544,19 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
         )}
       </div>
 
-      {/* Bottom Transport & Unlimited Timeline Bar */}
-      <div className="border-t border-white/[0.08] bg-[#0e1117] px-4 py-3 shrink-0">
+      {/* Slim Cinema Transport & Unlimited Timeline */}
+      <div className="border-t border-white/[0.07] bg-[#0c0e12] px-4 py-2.5 shrink-0">
         {isSeekable ? (
-          <div className="space-y-2.5">
-            {/* Scrubber Row */}
+          <div className="space-y-2">
             <div className="flex items-center gap-3">
-              <span className="font-mono text-xs text-white tabular-nums w-24 shrink-0">
+              <span className="font-mono text-[11px] text-white tabular-nums w-20 shrink-0">
                 {formatTimecode(currentTime)}
               </span>
 
               <div className="relative flex-1 flex items-center">
                 {exportConfig.useTrimRange && (
                   <div
-                    className="absolute h-1.5 bg-blue-500/35 rounded pointer-events-none"
+                    className="absolute h-1 bg-blue-500/45 rounded pointer-events-none"
                     style={{
                       left: `${inPercent}%`,
                       width: `${Math.max(0.5, outPercent - inPercent)}%`,
@@ -312,21 +575,20 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                 />
               </div>
 
-              <span className="font-mono text-xs text-[#8b95a5] tabular-nums w-24 text-right shrink-0">
+              <span className="font-mono text-[11px] text-[#7e8796] tabular-nums w-20 text-right shrink-0">
                 {formatTimecode(duration)}
               </span>
             </div>
 
-            {/* Transport Controls Row */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={onTogglePlay}
                   aria-label={isPlaying ? 'Pause video' : 'Play video'}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#f2f4f8] hover:bg-white text-[11px] font-semibold text-[#0b0d11] transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
                   <span>{isPlaying ? 'Pause' : 'Play'}</span>
                 </button>
 
@@ -335,9 +597,9 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                   onClick={() => onStepFrame(-1)}
                   title="Step back 1 frame"
                   aria-label="Step back 1 frame"
-                  className="p-1.5 rounded bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.08] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
+                  className="p-1.5 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.06] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
                 >
-                  <ChevronLeft className="w-4 h-4" />
+                  <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
 
                 <button
@@ -345,30 +607,30 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                   onClick={() => onStepFrame(1)}
                   title="Step forward 1 frame"
                   aria-label="Step forward 1 frame"
-                  className="p-1.5 rounded bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.08] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
+                  className="p-1.5 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.06] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
                 >
-                  <ChevronRight className="w-4 h-4" />
+                  <ChevronRight className="w-3.5 h-3.5" />
                 </button>
 
                 <button
                   type="button"
                   onClick={onToggleMute}
                   aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-                  className="p-1.5 rounded bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.08] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
+                  className="p-1.5 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.06] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer"
                 >
-                  {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
                 </button>
 
-                <div className="flex items-center gap-0.5 ml-1 p-0.5 bg-[#161b24] rounded border border-white/[0.06]">
+                <div className="flex items-center gap-0.5 ml-1 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                   {[0.5, 1, 1.5, 2].map((rate) => (
                     <button
                       key={rate}
                       type="button"
                       onClick={() => onChangePlaybackRate(rate)}
-                      className={`px-2 py-1 text-[11px] font-mono rounded transition-colors cursor-pointer tabular-nums ${
+                      className={`px-1.5 py-0.5 text-[10px] font-mono rounded-sm transition-colors cursor-pointer tabular-nums ${
                         playbackRate === rate
-                          ? 'bg-white/[0.14] text-white'
-                          : 'text-[#8b95a5] hover:text-white'
+                          ? 'bg-[#262b38] text-white'
+                          : 'text-[#7e8796] hover:text-white'
                       }`}
                     >
                       {rate}×
@@ -377,52 +639,55 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
                 </div>
               </div>
 
-              {/* Optional In / Out Range Trim for Multi-Hour Videos */}
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-[11px]">
                 <button
                   type="button"
                   onClick={onSetInPoint}
-                  className="px-2.5 py-1 rounded bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.08] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  className="px-2 py-1 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.06] text-[#a3abb8] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  Set In
+                  In
                 </button>
                 <button
                   type="button"
                   onClick={onSetOutPoint}
-                  className="px-2.5 py-1 rounded bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.08] text-[#c7cdd9] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  className="px-2 py-1 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.06] text-[#a3abb8] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  Set Out
+                  Out
                 </button>
                 {exportConfig.useTrimRange ? (
                   <>
-                    <span className="font-mono text-[11px] text-blue-400 tabular-nums whitespace-nowrap">
+                    <span className="font-mono text-[10px] text-blue-400 tabular-nums whitespace-nowrap">
                       {formatTimecode(exportConfig.inTime)} – {formatTimecode(exportConfig.outTime)}
                     </span>
                     <button
                       type="button"
                       onClick={onClearTrimRange}
-                      className="text-[11px] text-[#8b95a5] hover:text-white underline cursor-pointer whitespace-nowrap"
+                      className="text-[10px] text-[#7e8796] hover:text-white underline cursor-pointer whitespace-nowrap"
                     >
-                      Full Video
+                      Full
                     </button>
                   </>
                 ) : (
-                  <span className="text-[11px] text-[#8b95a5] whitespace-nowrap">
-                    Full Video Scope
-                  </span>
+                  <span className="text-[11px] text-[#6d7583] whitespace-nowrap">Full Scope</span>
                 )}
               </div>
             </div>
           </div>
         ) : (
-          <div className="flex items-center justify-between text-xs text-[#8b95a5]">
+          <div className="flex items-center justify-between text-[11px] text-[#7e8796]">
             <span>
               {videoInfo?.isLiveCamera
-                ? 'Live camera stream active — real-time WebGL2 face swap'
-                : 'Load a video file of any duration, live camera, or sample clip to begin'}
+                ? 'Live camera active — toggle Align Guide or Mask Brush above'
+                : videoInfo?.isStillImage
+                  ? 'Target photo active — live expression, lighting & alignment ready'
+                  : 'Load a video of any duration, target photo, live camera, or sample clip'}
             </span>
             <span className="font-mono tabular-nums">
-              {videoInfo?.isLiveCamera ? 'LIVE' : '00:00:00.00'}
+              {videoInfo?.isLiveCamera
+                ? 'LIVE'
+                : videoInfo?.isStillImage
+                  ? 'PHOTO'
+                  : '00:00:00.00'}
             </span>
           </div>
         )}

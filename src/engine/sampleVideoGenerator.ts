@@ -22,8 +22,8 @@ export async function generateSampleStudioVideo(): Promise<{
 
   const width = 1280;
   const height = 720;
-  const fps = 30;
-  const durationSec = 8;
+  const fps = 24;
+  const durationSec = 4;
   const totalFrames = fps * durationSec;
 
   const canvas = document.createElement('canvas');
@@ -42,7 +42,7 @@ export async function generateSampleStudioVideo(): Promise<{
 
   const recorder = new MediaRecorder(stream, {
     mimeType,
-    videoBitsPerSecond: 4_500_000,
+    videoBitsPerSecond: 3_500_000,
   });
 
   const chunks: BlobPart[] = [];
@@ -59,7 +59,7 @@ export async function generateSampleStudioVideo(): Promise<{
 
   recorder.start(200);
 
-  // Render smooth sinusoidal studio camera motion & gentle rotation over 8 seconds
+  // Render smooth sinusoidal studio camera motion & gentle tilt over 4 seconds
   for (let frame = 0; frame < totalFrames; frame++) {
     const t = frame / fps;
     const progress = (t / durationSec) * Math.PI * 2;
@@ -67,10 +67,10 @@ export async function generateSampleStudioVideo(): Promise<{
     const zoom = 1.05 + Math.sin(progress) * 0.03;
     const panX = Math.sin(progress) * 18;
     const panY = Math.cos(progress * 2) * 6;
-    const tiltRad = Math.sin(progress) * 0.022;
+    const tiltRad = Math.sin(progress) * 0.024;
 
     ctx.save();
-    ctx.fillStyle = '#0b0d11';
+    ctx.fillStyle = '#090a0d';
     ctx.fillRect(0, 0, width, height);
     ctx.translate(width / 2 + panX, height / 2 + panY);
     ctx.rotate(tiltRad);
@@ -78,7 +78,7 @@ export async function generateSampleStudioVideo(): Promise<{
     ctx.drawImage(img, -width / 2, -height / 2, width, height);
     ctx.restore();
 
-    await new Promise((r) => setTimeout(r, 1000 / fps));
+    await new Promise((r) => setTimeout(r, 20));
   }
 
   recorder.stop();

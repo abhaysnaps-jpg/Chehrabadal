@@ -10,14 +10,14 @@ import type {
   VideoSourceInfo,
 } from '../types/studio';
 
-export type InspectorTab = 'blend' | 'temporal' | 'engine' | 'export';
+export type InspectorTab = 'adjust' | 'smooth' | 'export';
 
 interface RightInspectorProps {
   activeTab: InspectorTab;
   onChangeTab: (tab: InspectorTab) => void;
   settings: SwapSettings;
   onChangeSettings: (next: SwapSettings) => void;
-  onResetBlend: () => void;
+  onResetAdjust: () => void;
   onResetTemporal: () => void;
   cacheStats: CacheStats;
   onClearCaches: () => void;
@@ -27,6 +27,7 @@ interface RightInspectorProps {
   onChangeExportConfig: (next: ExportConfig) => void;
   exportProgress: ExportProgressState;
   onStartExport: () => void;
+  onDownloadStillImage: () => void;
   onPauseExport: () => void;
   onResumeExport: () => void;
   onStopAndSaveExport: () => void;
@@ -55,10 +56,10 @@ const SliderRow: React.FC<SliderRowProps> = ({
   disabled = false,
   onChange,
 }) => (
-  <div className={`space-y-1.5 ${disabled ? 'opacity-45 pointer-events-none' : ''}`}>
-    <div className="flex items-center justify-between text-xs">
-      <span className="text-[#c7cdd9]">{label}</span>
-      <span className="font-mono text-[#e6eaf2] tabular-nums">
+  <div className={`space-y-1 ${disabled ? 'opacity-40 pointer-events-none' : ''}`}>
+    <div className="flex items-center justify-between text-[11px]">
+      <span className="text-[#a3abb8]">{label}</span>
+      <span className="font-mono text-[#e5e8ee] tabular-nums">
         {value > 0 && min < 0 ? `+${value}` : value}
         {unit}
       </span>
@@ -86,21 +87,21 @@ interface ToggleRowProps {
 const ToggleRow: React.FC<ToggleRowProps> = ({ label, description, checked, onChange }) => (
   <div className="flex items-start justify-between gap-3">
     <div className="min-w-0">
-      <div className="text-xs font-medium text-[#e6eaf2]">{label}</div>
-      {description && <p className="text-[11px] text-[#8b95a5] mt-0.5 leading-snug">{description}</p>}
+      <div className="text-[11px] font-medium text-[#e5e8ee]">{label}</div>
+      {description && <p className="text-[10px] text-[#7e8796] mt-0.5 leading-snug">{description}</p>}
     </div>
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`w-9 h-5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
-        checked ? 'bg-blue-600' : 'bg-[#252b36]'
+      className={`w-8 h-4.5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
+        checked ? 'bg-blue-600' : 'bg-[#252a34]'
       }`}
     >
       <span
-        className={`block w-4 h-4 rounded-full bg-white transition-transform duration-150 ${
-          checked ? 'translate-x-4' : 'translate-x-0'
+        className={`block w-3.5 h-3.5 rounded-full bg-white transition-transform duration-150 ${
+          checked ? 'translate-x-3.5' : 'translate-x-0'
         }`}
       />
     </button>
@@ -112,7 +113,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onChangeTab,
   settings,
   onChangeSettings,
-  onResetBlend,
+  onResetAdjust,
   onResetTemporal,
   cacheStats,
   onClearCaches,
@@ -122,6 +123,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onChangeExportConfig,
   exportProgress,
   onStartExport,
+  onDownloadStillImage,
   onPauseExport,
   onResumeExport,
   onStopAndSaveExport,
@@ -129,8 +131,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onResetExportState,
 }) => {
   const isSeekableVideo = Boolean(
-    videoInfo && !videoInfo.isLiveCamera && Number.isFinite(videoInfo.duration) && videoInfo.duration > 0
+    videoInfo &&
+      !videoInfo.isLiveCamera &&
+      !videoInfo.isStillImage &&
+      Number.isFinite(videoInfo.duration) &&
+      videoInfo.duration > 0
   );
+  const isStillPhoto = Boolean(videoInfo?.isStillImage);
   const canStartExport = isSeekableVideo && hasSourceFace;
 
   const totalSpan = Math.max(0.01, exportProgress.endTime - exportProgress.startTime);
@@ -141,26 +148,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       : Math.min(100, Math.round((doneSpan / totalSpan) * 100));
 
   const tabs: Array<{ id: InspectorTab; label: string }> = [
-    { id: 'blend', label: 'Blend' },
-    { id: 'temporal', label: 'Temporal' },
-    { id: 'engine', label: 'Engine' },
+    { id: 'adjust', label: 'Adjust' },
+    { id: 'smooth', label: 'Smooth & Cache' },
     { id: 'export', label: 'Export' },
   ];
 
   return (
-    <aside className="w-full lg:w-[316px] shrink-0 bg-[#10141c] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col overflow-hidden">
-      {/* Segmented Inspector Navigation */}
-      <div className="p-3 border-b border-white/[0.08] shrink-0">
-        <div className="grid grid-cols-4 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+    <aside className="w-full lg:w-[300px] shrink-0 bg-[#0e1015] border-t lg:border-t-0 lg:border-l border-white/[0.07] flex flex-col overflow-hidden">
+      {/* Segmented Inspector Tabs */}
+      <div className="p-2.5 border-b border-white/[0.07] shrink-0">
+        <div className="grid grid-cols-3 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
           {tabs.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => onChangeTab(t.id)}
-              className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+              className={`py-1.5 text-[11px] font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === t.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-[#9aa3b2] hover:text-white'
+                  ? 'bg-[#262b38] text-white'
+                  : 'text-[#8b93a2] hover:text-white'
               }`}
             >
               {t.label}
@@ -169,25 +175,74 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
       </div>
 
-      {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto studio-scroll p-4 space-y-5">
-        {activeTab === 'blend' && (
+      {/* Inspector Body */}
+      <div className="flex-1 overflow-y-auto studio-scroll p-3.5 space-y-5">
+        {activeTab === 'adjust' && (
           <>
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-semibold text-white">Face Blend & Color</h3>
-              <button
-                type="button"
-                onClick={onResetBlend}
-                className="flex items-center gap-1 text-[11px] text-[#8b95a5] hover:text-white transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset</span>
-              </button>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
+                  Position & Fit
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetAdjust}
+                  className="flex items-center gap-1 text-[10px] text-[#7e8796] hover:text-white transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
+
+              <SliderRow
+                label="Face Scale"
+                value={settings.scale}
+                min={85}
+                max={115}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, scale: v })}
+              />
+              <SliderRow
+                label="Horizontal Offset"
+                value={settings.offsetX}
+                min={-15}
+                max={15}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, offsetX: v })}
+              />
+              <SliderRow
+                label="Vertical Offset"
+                value={settings.offsetY}
+                min={-15}
+                max={15}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, offsetY: v })}
+              />
+              <SliderRow
+                label="Forehead Crop"
+                value={settings.foreheadCrop}
+                min={0}
+                max={45}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, foreheadCrop: v })}
+              />
+              <SliderRow
+                label="Jawline Fit"
+                value={settings.jawScale}
+                min={88}
+                max={112}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, jawScale: v })}
+              />
             </div>
 
-            <div className="space-y-4">
+            <div className="pt-4 border-t border-white/[0.07] space-y-3">
+              <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
+                Blend & Tone
+              </span>
+
               <SliderRow
-                label="Swap Opacity"
+                label="Opacity"
                 value={settings.opacity}
                 min={0}
                 max={100}
@@ -203,7 +258,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 onChange={(v) => onChangeSettings({ ...settings, feather: v })}
               />
               <SliderRow
-                label="Skin Color Match"
+                label="Expression Sync"
+                value={settings.expressionTransfer ?? 82}
+                min={0}
+                max={100}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, expressionTransfer: v })}
+              />
+              <SliderRow
+                label="3D Lighting Match"
+                value={settings.lightingMatch ?? 78}
+                min={0}
+                max={100}
+                unit="%"
+                onChange={(v) => onChangeSettings({ ...settings, lightingMatch: v })}
+              />
+              <SliderRow
+                label="Color Match"
                 value={settings.colorMatch}
                 min={0}
                 max={100}
@@ -211,82 +282,68 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 onChange={(v) => onChangeSettings({ ...settings, colorMatch: v })}
               />
               <SliderRow
-                label="Brightness Trim"
+                label="Brightness"
                 value={settings.brightness}
                 min={-30}
                 max={30}
                 onChange={(v) => onChangeSettings({ ...settings, brightness: v })}
               />
               <SliderRow
-                label="Warmth / Tint"
+                label="Warmth"
                 value={settings.warmth}
                 min={-30}
                 max={30}
                 onChange={(v) => onChangeSettings({ ...settings, warmth: v })}
               />
-              <SliderRow
-                label="Jawline Fit"
-                value={settings.jawScale}
-                min={90}
-                max={110}
-                unit="%"
-                onChange={(v) => onChangeSettings({ ...settings, jawScale: v })}
-              />
-            </div>
 
-            <div className="pt-4 border-t border-white/[0.08]">
-              <ToggleRow
-                label="Preserve Inner Mouth"
-                description="Reveals target speaker teeth and mouth interior during wide speech"
-                checked={settings.preserveInnerMouth}
-                onChange={(checked) =>
-                  onChangeSettings({ ...settings, preserveInnerMouth: checked })
-                }
-              />
+              <div className="pt-2">
+                <ToggleRow
+                  label="Preserve Inner Mouth"
+                  description="Shows target speaker teeth during open speech"
+                  checked={settings.preserveInnerMouth}
+                  onChange={(checked) =>
+                    onChangeSettings({ ...settings, preserveInnerMouth: checked })
+                  }
+                />
+              </div>
             </div>
           </>
         )}
 
-        {activeTab === 'temporal' && (
+        {activeTab === 'smooth' && (
           <>
-            <div className="flex items-center justify-between">
-              <h3 className="font-display text-sm font-semibold text-white">
-                Temporal Post-Processing
-              </h3>
-              <button
-                type="button"
-                onClick={onResetTemporal}
-                className="flex items-center gap-1 text-[11px] text-[#8b95a5] hover:text-white transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset</span>
-              </button>
-            </div>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
+                  Temporal Anti-Flicker
+                </span>
+                <button
+                  type="button"
+                  onClick={onResetTemporal}
+                  className="flex items-center gap-1 text-[10px] text-[#7e8796] hover:text-white transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
 
-            <p className="text-xs text-[#8b95a5] leading-relaxed">
-              Stabilizes landmarks and skin exposure across consecutive frames to prevent facial
-              shimmer and flickering.
-            </p>
+              <ToggleRow
+                label="Temporal Smoothing"
+                description="Stabilizes facial landmarks and lighting across frames"
+                checked={settings.postProcess.enabled}
+                onChange={(checked) =>
+                  onChangeSettings({
+                    ...settings,
+                    postProcess: { ...settings.postProcess, enabled: checked },
+                  })
+                }
+              />
 
-            <ToggleRow
-              label="Enable Temporal Smoothing"
-              description="Runs multi-frame landmark and color filtering on playback and export"
-              checked={settings.postProcess.enabled}
-              onChange={(checked) =>
-                onChangeSettings({
-                  ...settings,
-                  postProcess: { ...settings.postProcess, enabled: checked },
-                })
-              }
-            />
-
-            <div className="space-y-1.5">
-              <div className="text-xs text-[#c7cdd9]">Temporal Filter Mode</div>
-              <div className="grid grid-cols-3 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+              <div className="grid grid-cols-3 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                 {(
                   [
                     { id: 'one-euro', label: 'One-Euro' },
-                    { id: 'bidirectional', label: 'Bidirectional' },
+                    { id: 'bidirectional', label: 'Window' },
                     { id: 'off', label: 'Off' },
                   ] as Array<{ id: TemporalFilterMode; label: string }>
                 ).map((mode) => (
@@ -300,19 +357,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         postProcess: { ...settings.postProcess, filterMode: mode.id },
                       })
                     }
-                    className={`py-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 ${
+                    className={`py-1 text-[11px] font-medium rounded-sm transition-colors cursor-pointer disabled:opacity-40 ${
                       settings.postProcess.filterMode === mode.id
-                        ? 'bg-blue-600 text-white'
-                        : 'text-[#9aa3b2] hover:text-white'
+                        ? 'bg-[#262b38] text-white'
+                        : 'text-[#8b93a2] hover:text-white'
                     }`}
                   >
                     {mode.label}
                   </button>
                 ))}
               </div>
-            </div>
 
-            <div className="space-y-4 pt-2 border-t border-white/[0.08]">
               <SliderRow
                 label="Jitter Suppression"
                 value={settings.postProcess.jitterSuppression}
@@ -328,9 +383,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   })
                 }
               />
-
               <SliderRow
-                label="Motion Responsiveness"
+                label="Motion Response"
                 value={settings.postProcess.motionResponsiveness}
                 min={0}
                 max={100}
@@ -345,9 +399,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   })
                 }
               />
-
               <SliderRow
-                label="Color Exposure Stabilization"
+                label="Exposure Stabilize"
                 value={settings.postProcess.colorStabilization}
                 min={0}
                 max={100}
@@ -360,7 +413,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   })
                 }
               />
-
               <SliderRow
                 label="Drop-Frame Hold"
                 value={settings.postProcess.dropFrameHold}
@@ -375,12 +427,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   })
                 }
               />
-            </div>
 
-            <div className="pt-4 border-t border-white/[0.08]">
               <ToggleRow
-                label="Outlier Spike Rejection"
-                description="Clamps abrupt single-frame landmark jumps caused by motion blur"
+                label="Outlier Rejection"
                 checked={settings.postProcess.outlierRejection}
                 onChange={(checked) =>
                   onChangeSettings({
@@ -390,28 +439,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 }
               />
             </div>
-          </>
-        )}
 
-        {activeTab === 'engine' && (
-          <>
-            <h3 className="font-display text-sm font-semibold text-white">
-              Parallel Processing & Cache
-            </h3>
-            <p className="text-xs text-[#8b95a5] leading-relaxed">
-              Processes long videos in parallel lookahead batches while caching face models in
-              IndexedDB and landmark meshes in memory.
-            </p>
+            <div className="pt-4 border-t border-white/[0.07] space-y-3">
+              <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
+                Parallel Pipeline & Cache
+              </span>
 
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#c7cdd9]">Parallel Decode Workers</span>
-                  <span className="font-mono text-[#e6eaf2] tabular-nums">
-                    {settings.architecture.parallelWorkers}× concurrent
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#a3abb8]">Decode Workers</span>
+                  <span className="font-mono text-[#e5e8ee] tabular-nums">
+                    {settings.architecture.parallelWorkers}×
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+                <div className="grid grid-cols-4 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                   {[1, 2, 3, 4].map((count) => (
                     <button
                       key={count}
@@ -422,10 +463,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           architecture: { ...settings.architecture, parallelWorkers: count },
                         })
                       }
-                      className={`py-1.5 text-xs font-mono rounded transition-colors cursor-pointer tabular-nums ${
+                      className={`py-1 text-[11px] font-mono rounded-sm transition-colors cursor-pointer tabular-nums ${
                         settings.architecture.parallelWorkers === count
-                          ? 'bg-blue-600 text-white'
-                          : 'text-[#9aa3b2] hover:text-white'
+                          ? 'bg-[#262b38] text-white'
+                          : 'text-[#8b93a2] hover:text-white'
                       }`}
                     >
                       {count}×
@@ -434,14 +475,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#c7cdd9]">Lookahead Batch Size</span>
-                  <span className="font-mono text-[#e6eaf2] tabular-nums">
-                    {settings.architecture.batchSize} frames
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#a3abb8]">Lookahead Batch</span>
+                  <span className="font-mono text-[#e5e8ee] tabular-nums">
+                    {settings.architecture.batchSize}f
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+                <div className="grid grid-cols-4 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                   {[4, 8, 12, 16].map((sz) => (
                     <button
                       key={sz}
@@ -452,10 +493,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           architecture: { ...settings.architecture, batchSize: sz },
                         })
                       }
-                      className={`py-1.5 text-xs font-mono rounded transition-colors cursor-pointer tabular-nums ${
+                      className={`py-1 text-[11px] font-mono rounded-sm transition-colors cursor-pointer tabular-nums ${
                         settings.architecture.batchSize === sz
-                          ? 'bg-blue-600 text-white'
-                          : 'text-[#9aa3b2] hover:text-white'
+                          ? 'bg-[#262b38] text-white'
+                          : 'text-[#8b93a2] hover:text-white'
                       }`}
                     >
                       {sz}f
@@ -463,12 +504,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   ))}
                 </div>
               </div>
-            </div>
 
-            <div className="space-y-4 pt-4 border-t border-white/[0.08]">
               <ToggleRow
-                label="Persistent Model Cache (IndexedDB)"
-                description="Reuses cached 3.6 MB FaceLandmarker weights across parallel pools and reloads"
+                label="Model Cache (IndexedDB)"
                 checked={settings.architecture.enableModelCache}
                 onChange={(checked) =>
                   onChangeSettings({
@@ -479,8 +517,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
 
               <ToggleRow
-                label="Timeline Frame Landmark Cache"
-                description="Caches detected target face meshes per timestamp for instant re-renders"
+                label="Frame Landmark Cache"
                 checked={settings.architecture.enableFrameCache}
                 onChange={(checked) =>
                   onChangeSettings({
@@ -489,43 +526,30 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   })
                 }
               />
-            </div>
 
-            {/* Live Cache Readout */}
-            <div className="pt-4 border-t border-white/[0.08] space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-white">Cache Utilization</span>
+              <div className="pt-2 border-t border-white/[0.05] space-y-1 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#7e8796]">Weights DB</span>
+                  <span className="font-mono text-[#c7cdd9] tabular-nums">
+                    {cacheStats.modelCachedInDb
+                      ? `${(cacheStats.modelSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                      : 'Memory'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#7e8796]">Cached Frames</span>
+                  <span className="font-mono text-[#c7cdd9] tabular-nums">
+                    {cacheStats.frameLandmarksCached} ({cacheStats.frameCacheHits} hits)
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={onClearCaches}
-                  className="flex items-center gap-1 text-[11px] text-[#8b95a5] hover:text-red-400 transition-colors cursor-pointer"
+                  className="flex items-center gap-1 pt-1 text-[11px] text-[#7e8796] hover:text-red-400 transition-colors cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
                   <span>Clear Caches</span>
                 </button>
-              </div>
-
-              <div className="space-y-1.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-[#8b95a5]">Model Weights DB</span>
-                  <span className="font-mono text-[#e6eaf2] tabular-nums">
-                    {cacheStats.modelCachedInDb
-                      ? `Cached (${(cacheStats.modelSizeBytes / (1024 * 1024)).toFixed(1)} MB)`
-                      : 'Memory only'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[#8b95a5]">Source Topologies</span>
-                  <span className="font-mono text-[#e6eaf2] tabular-nums">
-                    {cacheStats.sourceTopologiesCached} cached
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[#8b95a5]">Cached Video Frames</span>
-                  <span className="font-mono text-[#e6eaf2] tabular-nums">
-                    {cacheStats.frameLandmarksCached} ({cacheStats.frameCacheHits} hits)
-                  </span>
-                </div>
               </div>
             </div>
           </>
@@ -533,22 +557,24 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {activeTab === 'export' && (
           <>
-            <h3 className="font-display text-sm font-semibold text-white">Unlimited Export</h3>
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#7e8796]">
+              Unlimited Export
+            </span>
 
             {exportProgress.status === 'idle' && (
               <div className="space-y-4">
                 <div className="space-y-1.5">
-                  <div className="text-xs text-[#c7cdd9]">Render Pipeline</div>
-                  <div className="grid grid-cols-2 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+                  <div className="text-[11px] text-[#a3abb8]">Render Pipeline</div>
+                  <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                     <button
                       type="button"
                       onClick={() =>
                         onChangeExportConfig({ ...exportConfig, speedMode: 'frame-accurate' })
                       }
-                      className={`py-1.5 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`py-1.5 px-2 text-[11px] font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
                         exportConfig.speedMode === 'frame-accurate'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-[#9aa3b2] hover:text-white'
+                          ? 'bg-[#262b38] text-white'
+                          : 'text-[#8b93a2] hover:text-white'
                       }`}
                     >
                       Parallel Batch
@@ -558,54 +584,49 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       onClick={() =>
                         onChangeExportConfig({ ...exportConfig, speedMode: 'audio-synced' })
                       }
-                      className={`py-1.5 px-2 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`py-1.5 px-2 text-[11px] font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
                         exportConfig.speedMode === 'audio-synced'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-[#9aa3b2] hover:text-white'
+                          ? 'bg-[#262b38] text-white'
+                          : 'text-[#8b93a2] hover:text-white'
                       }`}
                     >
-                      Audio-Synced (1×)
+                      Audio-Synced
                     </button>
                   </div>
-                  <p className="text-[11px] text-[#8b95a5] leading-snug">
-                    {exportConfig.speedMode === 'frame-accurate'
-                      ? `Uses ${settings.architecture.parallelWorkers}× parallel decoders + bidirectional temporal smoothing (video only).`
-                      : 'Streams video in real time with One-Euro temporal smoothing and preserves original audio.'}
-                  </p>
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-xs text-[#c7cdd9]">Output Resolution</div>
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+                  <div className="text-[11px] text-[#a3abb8]">Resolution</div>
+                  <div className="grid grid-cols-3 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                     {(['original', '1080p', '720p'] as const).map((res) => (
                       <button
                         key={res}
                         type="button"
                         onClick={() => onChangeExportConfig({ ...exportConfig, resolution: res })}
-                        className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                        className={`py-1 text-[11px] font-medium rounded-sm transition-colors cursor-pointer ${
                           exportConfig.resolution === res
-                            ? 'bg-blue-600 text-white'
-                            : 'text-[#9aa3b2] hover:text-white'
+                            ? 'bg-[#262b38] text-white'
+                            : 'text-[#8b93a2] hover:text-white'
                         }`}
                       >
-                        {res === 'original' ? 'Original' : res}
+                        {res === 'original' ? 'Source' : res}
                       </button>
                     ))}
                   </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-xs text-[#c7cdd9]">Target Frame Rate</div>
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#161b24] rounded-md border border-white/[0.06]">
+                  <div className="text-[11px] text-[#a3abb8]">Frame Rate</div>
+                  <div className="grid grid-cols-3 gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
                     {[24, 30, 60].map((fps) => (
                       <button
                         key={fps}
                         type="button"
                         onClick={() => onChangeExportConfig({ ...exportConfig, fps })}
-                        className={`py-1.5 text-xs font-mono rounded transition-colors cursor-pointer tabular-nums ${
+                        className={`py-1 text-[11px] font-mono rounded-sm transition-colors cursor-pointer tabular-nums ${
                           exportConfig.fps === fps
-                            ? 'bg-blue-600 text-white'
-                            : 'text-[#9aa3b2] hover:text-white'
+                            ? 'bg-[#262b38] text-white'
+                            : 'text-[#8b93a2] hover:text-white'
                         }`}
                       >
                         {fps} fps
@@ -617,11 +638,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 {exportConfig.speedMode === 'audio-synced' && (
                   <ToggleRow
                     label="Include Original Audio"
-                    description={
-                      videoInfo?.hasAudio
-                        ? 'Muxes original soundtrack directly into export'
-                        : 'Current clip has no audio track'
-                    }
                     checked={exportConfig.includeAudio}
                     onChange={(checked) =>
                       onChangeExportConfig({ ...exportConfig, includeAudio: checked })
@@ -629,10 +645,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   />
                 )}
 
-                <div className="pt-3 border-t border-white/[0.08] space-y-2 text-xs">
+                <div className="pt-3 border-t border-white/[0.07] space-y-1.5 text-[11px]">
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Export Duration</span>
-                    <span className="font-mono text-white tabular-nums">
+                    <span className="text-[#7e8796]">Duration</span>
+                    <span className="font-mono text-[#e5e8ee] tabular-nums">
                       {isSeekableVideo
                         ? exportConfig.useTrimRange
                           ? formatDurationCompact(exportConfig.outTime - exportConfig.inTime)
@@ -641,39 +657,50 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Duration Cap</span>
-                    <span className="font-mono text-emerald-400">Unlimited</span>
+                    <span className="text-[#7e8796]">Time Limit</span>
+                    <span className="font-mono text-emerald-400">None</span>
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={!canStartExport}
-                  onClick={onStartExport}
-                  className="w-full py-2.5 px-4 rounded-md text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:bg-white/[0.08] disabled:text-[#8b95a5] transition-colors cursor-pointer"
-                >
-                  {!videoInfo
-                    ? 'Load a Video First'
-                    : videoInfo.isLiveCamera
-                      ? 'Stop Camera & Load Video to Export'
-                      : !hasSourceFace
-                        ? 'Select a Source Face'
-                        : 'Start Unlimited Export'}
-                </button>
+                {isStillPhoto ? (
+                  <button
+                    type="button"
+                    disabled={!hasSourceFace}
+                    onClick={onDownloadStillImage}
+                    className="w-full py-2 px-3 rounded text-xs font-semibold text-[#0b0d11] bg-[#f2f4f8] hover:bg-white disabled:bg-white/10 disabled:text-[#6d7583] transition-colors cursor-pointer"
+                  >
+                    {!hasSourceFace ? 'Select Source Face' : 'Download Swapped Photo (PNG)'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canStartExport}
+                    onClick={onStartExport}
+                    className="w-full py-2 px-3 rounded text-xs font-semibold text-[#0b0d11] bg-[#f2f4f8] hover:bg-white disabled:bg-white/10 disabled:text-[#6d7583] transition-colors cursor-pointer"
+                  >
+                    {!videoInfo
+                      ? 'Load Video First'
+                      : videoInfo.isLiveCamera
+                        ? 'Stop Camera to Export'
+                        : !hasSourceFace
+                          ? 'Select Source Face'
+                          : 'Render Full Video'}
+                  </button>
+                )}
               </div>
             )}
 
             {(exportProgress.status === 'rendering' || exportProgress.status === 'paused') && (
               <div className="space-y-4">
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-white">
-                      {exportProgress.status === 'paused' ? 'Render Paused' : 'Rendering Video'}
+                      {exportProgress.status === 'paused' ? 'Paused' : 'Rendering'}
                     </span>
-                    <span className="font-mono text-blue-400 tabular-nums">{pct}%</span>
+                    <span className="font-mono text-[#e5e8ee] tabular-nums">{pct}%</span>
                   </div>
 
-                  <div className="h-2 w-full rounded bg-[#1b202b] overflow-hidden">
+                  <div className="h-1.5 w-full rounded-full bg-[#1a1e28] overflow-hidden">
                     <div
                       className="h-full bg-blue-500 transition-all duration-150"
                       style={{ width: `${pct}%` }}
@@ -681,64 +708,58 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   </div>
                 </div>
 
-                <div className="space-y-1.5 text-xs pt-2 border-t border-white/[0.08]">
+                <div className="space-y-1.5 text-[11px] pt-2 border-t border-white/[0.07]">
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Timeline Position</span>
+                    <span className="text-[#7e8796]">Timecode</span>
                     <span className="font-mono text-white tabular-nums">
                       {formatTimecode(exportProgress.currentTime)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Frames Rendered</span>
+                    <span className="text-[#7e8796]">Frames</span>
                     <span className="font-mono text-white tabular-nums">
                       {exportProgress.framesRendered}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Parallel Workers</span>
+                    <span className="text-[#7e8796]">Workers / Hits</span>
                     <span className="font-mono text-white tabular-nums">
-                      {exportProgress.activeWorkers || 1}×
+                      {exportProgress.activeWorkers || 1}× / {exportProgress.cacheHits || 0}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Landmark Cache Hits</span>
-                    <span className="font-mono text-white tabular-nums">
-                      {exportProgress.cacheHits || 0}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Throughput</span>
+                    <span className="text-[#7e8796]">Speed</span>
                     <span className="font-mono text-white tabular-nums">
                       {exportProgress.estimatedFps.toFixed(1)} fps
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[#8b95a5]">Elapsed / ETA</span>
+                    <span className="text-[#7e8796]">Elapsed / ETA</span>
                     <span className="font-mono text-white tabular-nums">
                       {formatDurationCompact(exportProgress.elapsedSeconds)} /{' '}
                       {exportProgress.etaSeconds !== null
                         ? formatDurationCompact(exportProgress.etaSeconds)
-                        : 'Calculating'}
+                        : '—'}
                     </span>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 pt-2">
+                <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={
                       exportProgress.status === 'paused' ? onResumeExport : onPauseExport
                     }
-                    className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.1] text-xs font-medium text-white cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.08] text-[11px] font-medium text-white cursor-pointer"
                   >
                     {exportProgress.status === 'paused' ? (
                       <>
-                        <Play className="w-3.5 h-3.5" />
+                        <Play className="w-3 h-3" />
                         <span>Resume</span>
                       </>
                     ) : (
                       <>
-                        <Pause className="w-3.5 h-3.5" />
+                        <Pause className="w-3 h-3" />
                         <span>Pause</span>
                       </>
                     )}
@@ -747,9 +768,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <button
                     type="button"
                     onClick={onStopAndSaveExport}
-                    className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#f2f4f8] hover:bg-white text-[11px] font-semibold text-[#0b0d11] cursor-pointer"
                   >
-                    <Square className="w-3.5 h-3.5" />
+                    <Square className="w-3 h-3" />
                     <span>Save Now</span>
                   </button>
                 </div>
@@ -757,17 +778,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={onCancelExport}
-                  className="w-full py-2 text-xs text-[#9aa3b2] hover:text-red-400 transition-colors cursor-pointer"
+                  className="w-full py-1.5 text-[11px] text-[#7e8796] hover:text-red-400 transition-colors cursor-pointer"
                 >
-                  Cancel Render
+                  Cancel
                 </button>
               </div>
             )}
 
             {exportProgress.status === 'completed' && exportProgress.downloadUrl && (
-              <div className="space-y-4">
-                <div className="p-3 rounded-md bg-emerald-500/10 border border-emerald-500/30">
-                  <div className="text-xs font-semibold text-emerald-300">Render Complete</div>
+              <div className="space-y-3">
+                <div className="p-3 rounded bg-emerald-500/10 border border-emerald-500/25">
+                  <div className="text-xs font-medium text-emerald-300">Render Complete</div>
                   <div className="text-[11px] text-[#c7cdd9] mt-1 font-mono tabular-nums">
                     {exportProgress.framesRendered} frames in{' '}
                     {formatDurationCompact(exportProgress.elapsedSeconds)}
@@ -777,33 +798,33 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <a
                   href={exportProgress.downloadUrl}
                   download={exportProgress.downloadFilename || 'swapped_video.webm'}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 transition-colors"
+                  className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded text-xs font-semibold text-[#0b0d11] bg-[#f2f4f8] hover:bg-white transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download Swapped Video</span>
+                  <span>Download Video</span>
                 </a>
 
                 <button
                   type="button"
                   onClick={onResetExportState}
-                  className="w-full py-2 text-xs text-[#9aa3b2] hover:text-white border border-white/[0.08] rounded-md transition-colors cursor-pointer"
+                  className="w-full py-1.5 text-[11px] text-[#8b93a2] hover:text-white border border-white/[0.08] rounded transition-colors cursor-pointer"
                 >
-                  Configure New Export
+                  New Export
                 </button>
               </div>
             )}
 
             {exportProgress.status === 'error' && (
               <div className="space-y-3">
-                <div className="p-3 rounded-md bg-red-500/10 border border-red-500/30 text-xs text-red-300">
+                <div className="p-3 rounded bg-red-500/10 border border-red-500/25 text-xs text-red-300">
                   {exportProgress.errorMessage || 'Export failed'}
                 </div>
                 <button
                   type="button"
                   onClick={onResetExportState}
-                  className="w-full py-2 text-xs font-medium text-white bg-[#161b24] hover:bg-[#1e2430] border border-white/[0.1] rounded-md cursor-pointer"
+                  className="w-full py-1.5 text-xs font-medium text-white bg-[#151820] border border-white/[0.08] rounded cursor-pointer"
                 >
-                  Back to Export Settings
+                  Back
                 </button>
               </div>
             )}

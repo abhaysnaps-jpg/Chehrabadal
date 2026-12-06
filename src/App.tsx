@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { InfoModal } from './components/InfoModal';
-import { LeftSourceSidebar } from './components/LeftSourceSidebar';
+import { LeftSourceSidebar, type CustomPortraitEntry } from './components/LeftSourceSidebar';
 import { PreviewViewport } from './components/PreviewViewport';
 import { RightInspector, type InspectorTab } from './components/RightInspector';
 import { TopBar, type ModalTopic } from './components/TopBar';
+import { computeAlignmentMetrics, drawAlignmentAssistantOverlay } from './engine/alignmentAnalyzer';
 import { SkinColorSampler, type ColorStats } from './engine/colorMatcher';
 import { PRESET_FACES } from './engine/faceConstants';
 import { faceLandmarkerService } from './engine/faceLandmarkerService';
+import { FaceMaskManager } from './engine/faceMaskManager';
 import { buildFaceMeshTopology, type FaceMeshTopology } from './engine/faceMeshTopology';
 import { modelCache } from './engine/modelCache';
 import { generateSampleStudioVideo } from './engine/sampleVideoGenerator';
@@ -14,25 +16,22 @@ import { TemporalPostProcessor } from './engine/temporalPostProcessor';
 import { startUnlimitedVideoExport, type ExportJobController } from './engine/videoExporter';
 import { drawMeshOverlay, WebGLFaceSwapRenderer } from './engine/webglFaceSwapRenderer';
 import {
+  DEFAULT_MASK_BRUSH,
   DEFAULT_POST_PROCESS,
   DEFAULT_SWAP_SETTINGS,
+  type AlignmentMetrics,
   type CacheStats,
   type ExportConfig,
   type ExportProgressState,
+  type FaceSlotBinding,
+  type FaceSlotMap,
+  type LoadedSourceIdentity,
+  type MaskBrushSettings,
   type NormalizedLandmark,
   type SwapSettings,
   type VideoSourceInfo,
   type ViewMode,
 } from './types/studio';
-
-interface LoadedSourceIdentity {
-  id: string;
-  url: string;
-  image: HTMLImageElement;
-  landmarks: NormalizedLandmark[];
-  topology: FaceMeshTopology;
-  colorStats: ColorStats;
-}
 
 const INITIAL_EXPORT_PROGRESS: ExportProgressState = {
   status: 'idle',
@@ -49,6 +48,17 @@ const INITIAL_EXPORT_PROGRESS: ExportProgressState = {
   errorMessage: null,
 };
 
+function resolveSourceForSlot(
+  slotIdx: number,
+  faceSlotMap: FaceSlotMap,
+  fallbackSourceId: string | null,
+  registry: Record<string, LoadedSourceIdentity>
+): LoadedSourceIdentity | null {
+  const mappedId = slotIdx in faceSlotMap ? faceSlotMap[slotIdx] : fallbackSourceId;
+  if (!mappedId) return null;
+  return registry[mappedId] || null;
+}
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -58,17 +68,32 @@ export default function App() {
 
   const rendererRef = useRef<WebGLFaceSwapRenderer | null>(null);
   const colorSamplerRef = useRef<SkinColorSampler | null>(null);
+  const faceMaskManagerRef = useRef<FaceMaskManager>(new FaceMaskManager());
   const livePostProcessorRef = useRef<TemporalPostProcessor>(new TemporalPostProcessor());
   const exportControllerRef = useRef<ExportJobController | null>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
+  const targetImageRef = useRef<HTMLImageElement | null>(null);
   const createdObjectUrlsRef = useRef<string[]>([]);
 
+  // Cached latest tracked faces for paused rendering, still targets, brush projection & alignment
+  const latestTrackedRef = useRef<{
+    videoTime: number;
+    faces: NormalizedLandmark[][];
+    colorStats: ColorStats[];
+  }>({ videoTime: -1, faces: [], colorStats: [] });
+
   const [modalTopic, setModalTopic] = useState<ModalTopic>(null);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('blend');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('adjust');
   const [viewMode, setViewMode] = useState<ViewMode>('swapped');
   const [splitRatio, setSplitRatio] = useState(0.5);
 
   const [settings, setSettings] = useState<SwapSettings>(DEFAULT_SWAP_SETTINGS);
+  const [maskBrush, setMaskBrush] = useState<MaskBrushSettings>(DEFAULT_MASK_BRUSH);
+  const [maskHasEdits, setMaskHasEdits] = useState(false);
+
+  const [showAlignmentAssistant, setShowAlignmentAssistant] = useState(false);
+  const [alignmentMetrics, setAlignmentMetrics] = useState<AlignmentMetrics | null>(null);
+
   const [videoInfo, setVideoInfo] = useState<VideoSourceInfo | null>(null);
   const [isLoadingSample, setIsLoadingSample] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -80,12 +105,14 @@ export default function App() {
   const [liveFps, setLiveFps] = useState(0);
   const [detectedFacesCount, setDetectedFacesCount] = useState(0);
 
-  const [selectedSourceId, setSelectedSourceId] = useState<string>(PRESET_FACES[0].id);
-  const [customSourceUrl, setCustomSourceUrl] = useState<string | null>(null);
-  const [sourceIdentity, setSourceIdentity] = useState<LoadedSourceIdentity | null>(null);
+  // Multi-face source registry & per-face slot bindings
+  const [sourceRegistry, setSourceRegistry] = useState<Record<string, LoadedSourceIdentity>>({});
+  const [customPortraits, setCustomPortraits] = useState<CustomPortraitEntry[]>([]);
+  const [activeAssignSlot, setActiveAssignSlot] = useState<number | 'all'>('all');
+  const [fallbackSourceId, setFallbackSourceId] = useState<string | null>(PRESET_FACES[0].id);
+  const [faceSlotMap, setFaceSlotMap] = useState<FaceSlotMap>({});
   const [sourceDetecting, setSourceDetecting] = useState(false);
   const [sourceError, setSourceError] = useState<string | null>(null);
-  const [selectedFaceIndex, setSelectedFaceIndex] = useState<number | 'all'>('all');
 
   const [cacheStats, setCacheStats] = useState<CacheStats>(() => modelCache.getStats());
 
@@ -100,19 +127,28 @@ export default function App() {
   });
   const [exportProgress, setExportProgress] = useState<ExportProgressState>(INITIAL_EXPORT_PROGRESS);
 
-  // Synced refs for 60fps animation loop without re-creating closures
+  // Refs synced for 60fps render loop
   const settingsRef = useRef(settings);
+  const maskBrushRef = useRef(maskBrush);
   const viewModeRef = useRef(viewMode);
   const splitRatioRef = useRef(splitRatio);
-  const selectedFaceIndexRef = useRef(selectedFaceIndex);
-  const sourceIdentityRef = useRef(sourceIdentity);
+  const showAlignmentAssistantRef = useRef(showAlignmentAssistant);
+  const activeAssignSlotRef = useRef(activeAssignSlot);
+  const fallbackSourceIdRef = useRef(fallbackSourceId);
+  const faceSlotMapRef = useRef(faceSlotMap);
+  const sourceRegistryRef = useRef(sourceRegistry);
   const videoInfoRef = useRef(videoInfo);
+  const latestMetricsRef = useRef<AlignmentMetrics | null>(null);
 
   settingsRef.current = settings;
+  maskBrushRef.current = maskBrush;
   viewModeRef.current = viewMode;
   splitRatioRef.current = splitRatio;
-  selectedFaceIndexRef.current = selectedFaceIndex;
-  sourceIdentityRef.current = sourceIdentity;
+  showAlignmentAssistantRef.current = showAlignmentAssistant;
+  activeAssignSlotRef.current = activeAssignSlot;
+  fallbackSourceIdRef.current = fallbackSourceId;
+  faceSlotMapRef.current = faceSlotMap;
+  sourceRegistryRef.current = sourceRegistry;
   videoInfoRef.current = videoInfo;
 
   const refreshCacheStats = useCallback(() => {
@@ -124,10 +160,14 @@ export default function App() {
     return url;
   };
 
-  // Load & cache a source face portrait
-  const loadSourceFace = useCallback(
-    async (id: string, url: string) => {
-      setSelectedSourceId(id);
+  const loadSourceIdentity = useCallback(
+    async (id: string, name: string, url: string): Promise<LoadedSourceIdentity | null> => {
+      const existing = sourceRegistryRef.current[id];
+      if (existing) {
+        rendererRef.current?.registerSourceImage(id, existing.image);
+        return existing;
+      }
+
       setSourceDetecting(true);
       setSourceError(null);
 
@@ -149,9 +189,8 @@ export default function App() {
         if (!cached) {
           const landmarks = await faceLandmarkerService.detectSourceFace(img);
           if (!landmarks) {
-            setSourceError('No clear face detected in this photo. Try a front-facing portrait.');
-            setSourceDetecting(false);
-            return;
+            setSourceError('No clear face detected. Try a front-facing portrait.');
+            return null;
           }
 
           const topology = buildFaceMeshTopology(
@@ -180,6 +219,7 @@ export default function App() {
 
         const loaded: LoadedSourceIdentity = {
           id,
+          name,
           url,
           image: img,
           landmarks: cached.landmarks,
@@ -187,13 +227,13 @@ export default function App() {
           colorStats: cached.colorStats,
         };
 
-        setSourceIdentity(loaded);
-        if (rendererRef.current) {
-          rendererRef.current.setSourceImage(img);
-        }
+        setSourceRegistry((prev) => ({ ...prev, [id]: loaded }));
+        rendererRef.current?.registerSourceImage(id, img);
         refreshCacheStats();
+        return loaded;
       } catch (err) {
         setSourceError(err instanceof Error ? err.message : 'Failed to process source face');
+        return null;
       } finally {
         setSourceDetecting(false);
       }
@@ -201,10 +241,9 @@ export default function App() {
     [refreshCacheStats]
   );
 
-  // Initialize default source portrait and MediaPipe model on mount
   useEffect(() => {
     colorSamplerRef.current = new SkinColorSampler();
-    loadSourceFace(PRESET_FACES[0].id, PRESET_FACES[0].imageUrl);
+    loadSourceIdentity(PRESET_FACES[0].id, PRESET_FACES[0].name, PRESET_FACES[0].imageUrl);
 
     return () => {
       exportControllerRef.current?.cancel();
@@ -214,21 +253,26 @@ export default function App() {
         URL.revokeObjectURL(url);
       }
     };
-  }, [loadSourceFace]);
+  }, [loadSourceIdentity]);
 
-  // Initialize WebGL2 Renderer whenever preview canvas mounts for a loaded video
+  // Recreate WebGL2 renderer cleanly whenever preview canvas element mounts or target media changes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !videoInfo) return;
 
     try {
-      if (!rendererRef.current) {
+      if (!rendererRef.current || rendererRef.current.getCanvas() !== canvas) {
+        rendererRef.current?.dispose();
         rendererRef.current = new WebGLFaceSwapRenderer(canvas);
       }
       rendererRef.current.resize(videoInfo.width, videoInfo.height);
-      if (sourceIdentityRef.current?.image) {
-        rendererRef.current.setSourceImage(sourceIdentityRef.current.image);
+      for (const src of Object.values(sourceRegistryRef.current)) {
+        rendererRef.current.registerSourceImage(src.id, src.image);
       }
+      rendererRef.current.syncMaskCanvas(
+        faceMaskManagerRef.current.getCanvas(),
+        faceMaskManagerRef.current.getVersion()
+      );
       if (overlayCanvasRef.current) {
         overlayCanvasRef.current.width = videoInfo.width;
         overlayCanvasRef.current.height = videoInfo.height;
@@ -238,102 +282,188 @@ export default function App() {
     }
   }, [videoInfo]);
 
-  // Main 60fps real-time tracking, temporal post-processing, and WebGL2 rendering loop
+  // Real-time 60fps detection, multi-face expression rendering, alignment overlay & UV mask sync
   useEffect(() => {
     if (!videoInfo) return;
 
     let rafId = 0;
     let framesInWindow = 0;
     let lastFpsStamp = performance.now();
-    let lastDrawnVideoTime = -1;
 
     const loop = () => {
       const video = videoRef.current;
+      const stillImg = targetImageRef.current;
       const renderer = rendererRef.current;
       const sampler = colorSamplerRef.current;
+      const vInfo = videoInfoRef.current;
 
-      if (video && renderer && sampler && video.readyState >= 2 && video.videoWidth > 0) {
-        const isLive = videoInfoRef.current?.isLiveCamera;
-        const vTime = isLive ? performance.now() / 1000 : video.currentTime;
-        const shouldProcess =
-          isLive || !video.paused || Math.abs(vTime - lastDrawnVideoTime) > 1e-4;
+      const isStill = Boolean(vInfo?.isStillImage && stillImg);
+      const isVideoReady = Boolean(video && video.readyState >= 2 && video.videoWidth > 0);
 
-        // Resize renderer if stream dimensions change dynamically
+      if (renderer && sampler && vInfo && (isStill || isVideoReady)) {
+        const isLive = Boolean(vInfo.isLiveCamera);
+        const mediaWidth = isStill ? stillImg!.naturalWidth || vInfo.width : video!.videoWidth;
+        const mediaHeight = isStill ? stillImg!.naturalHeight || vInfo.height : video!.videoHeight;
+        const vTime = isStill ? 0 : isLive ? performance.now() / 1000 : video!.currentTime;
+
         if (
           canvasRef.current &&
-          (canvasRef.current.width !== video.videoWidth ||
-            canvasRef.current.height !== video.videoHeight)
+          (canvasRef.current.width !== mediaWidth || canvasRef.current.height !== mediaHeight)
         ) {
-          renderer.resize(video.videoWidth, video.videoHeight);
+          renderer.resize(mediaWidth, mediaHeight);
           if (overlayCanvasRef.current) {
-            overlayCanvasRef.current.width = video.videoWidth;
-            overlayCanvasRef.current.height = video.videoHeight;
+            overlayCanvasRef.current.width = mediaWidth;
+            overlayCanvasRef.current.height = mediaHeight;
           }
         }
 
         const currentSettings = settingsRef.current;
-        const srcId = sourceIdentityRef.current;
+        const registry = sourceRegistryRef.current;
+        const slotMap = faceSlotMapRef.current;
+        const fallbackId = fallbackSourceIdRef.current;
+        const brush = maskBrushRef.current;
 
-        const cacheKey =
-          !isLive && currentSettings.architecture.enableFrameCache && videoInfoRef.current?.url
-            ? videoInfoRef.current.url
-            : undefined;
+        // Ensure all loaded source portraits are registered in GPU texture pool
+        for (const src of Object.values(registry)) {
+          if (!renderer.hasRegisteredSource(src.id)) {
+            renderer.registerSourceImage(src.id, src.image);
+          }
+        }
 
-        const detected = faceLandmarkerService.detectTargetFaces(
-          video,
-          performance.now(),
-          !isLive && video.paused,
-          cacheKey
-        );
+        let faces = latestTrackedRef.current.faces;
+        let colorStats = latestTrackedRef.current.colorStats;
 
-        const rawColors = detected.map((face) => sampler.sampleSkinStats(video, face));
-        const stabilized = livePostProcessorRef.current.processFrame({
-          detectedFaces: detected,
-          rawColorStats: rawColors,
-          timestampSec: vTime,
-          settings: currentSettings.postProcess,
+        if (!isStill && video) {
+          const isPausedStaticFrame =
+            !isLive &&
+            video.paused &&
+            Math.abs(vTime - latestTrackedRef.current.videoTime) < 1e-4 &&
+            latestTrackedRef.current.faces.length > 0;
+
+          if (!isPausedStaticFrame) {
+            const cacheKey =
+              !isLive && currentSettings.architecture.enableFrameCache && vInfo.url
+                ? vInfo.url
+                : undefined;
+
+            const detected = faceLandmarkerService.detectTargetFaces(
+              video,
+              performance.now(),
+              !isLive && video.paused,
+              cacheKey
+            );
+
+            const rawColors = detected.map((face) => sampler.sampleSkinStats(video, face));
+            const stabilized = livePostProcessorRef.current.processFrame({
+              detectedFaces: detected,
+              rawColorStats: rawColors,
+              timestampSec: vTime,
+              settings: currentSettings.postProcess,
+            });
+
+            faces = stabilized.faces;
+            colorStats = stabilized.colorStats;
+            latestTrackedRef.current = { videoTime: vTime, faces, colorStats };
+            setDetectedFacesCount((prev) => (prev !== faces.length ? faces.length : prev));
+          }
+        }
+
+        // Build per-face simultaneous bindings
+        const faceBindings: Array<FaceSlotBinding | null> = faces.map((_, idx) => {
+          const src = resolveSourceForSlot(idx, slotMap, fallbackId, registry);
+          if (!src) return null;
+          return {
+            sourceId: src.id,
+            sourceLandmarks: src.landmarks,
+            topology: src.topology,
+            srcColorStats: src.colorStats,
+          };
         });
 
-        setDetectedFacesCount((prev) =>
-          prev !== stabilized.faces.length ? stabilized.faces.length : prev
+        renderer.syncMaskCanvas(
+          faceMaskManagerRef.current.getCanvas(),
+          faceMaskManagerRef.current.getVersion()
         );
 
         renderer.renderFrame({
-          video,
-          sourceLandmarks: srcId?.landmarks || null,
-          topology: srcId?.topology || null,
-          targetFaces: stabilized.faces,
-          selectedFaceIndex: selectedFaceIndexRef.current,
+          video: isStill ? stillImg! : video!,
+          targetFaces: faces,
+          faceBindings,
           settings: currentSettings,
-          srcColorStats: srcId?.colorStats || {
-            mean: [0.55, 0.44, 0.38],
-            std: [0.16, 0.14, 0.13],
-          },
-          dstColorStatsList: stabilized.colorStats,
+          dstColorStatsList: colorStats,
           viewMode: viewModeRef.current,
           splitRatio: splitRatioRef.current,
+          showMaskTint: brush.active && brush.showOverlay,
         });
 
+        // Draw 2D overlays (Mesh and/or Alignment Assistant)
         if (overlayCanvasRef.current) {
           const oCtx = overlayCanvasRef.current.getContext('2d');
           if (oCtx) {
+            const ow = overlayCanvasRef.current.width;
+            const oh = overlayCanvasRef.current.height;
+            oCtx.clearRect(0, 0, ow, oh);
+
             if (viewModeRef.current === 'mesh') {
-              drawMeshOverlay(
-                oCtx,
-                overlayCanvasRef.current.width,
-                overlayCanvasRef.current.height,
-                stabilized.faces,
-                srcId?.topology || null,
-                selectedFaceIndexRef.current
-              );
-            } else if (shouldProcess) {
-              oCtx.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
+              const fallbackSrc = fallbackId ? registry[fallbackId] : Object.values(registry)[0];
+              const fallbackTopology: FaceMeshTopology | null = fallbackSrc?.topology || null;
+              drawMeshOverlay(oCtx, ow, oh, faces, faceBindings, fallbackTopology);
+            }
+
+            if (showAlignmentAssistantRef.current && faces.length > 0) {
+              const preferredSlot =
+                activeAssignSlotRef.current === 'all' ? 0 : activeAssignSlotRef.current;
+              const inspectSlot = preferredSlot < faces.length ? preferredSlot : 0;
+              const targetLms = faces[inspectSlot];
+              const boundSource =
+                resolveSourceForSlot(inspectSlot, slotMap, fallbackId, registry) ||
+                (fallbackId ? registry[fallbackId] : Object.values(registry)[0]) ||
+                null;
+
+              if (targetLms && boundSource) {
+                const metrics = computeAlignmentMetrics({
+                  slotIndex: inspectSlot,
+                  sourceName: boundSource.name.split(' ')[0],
+                  sourceLandmarks: boundSource.landmarks,
+                  targetLandmarks: targetLms,
+                  settings: currentSettings,
+                  videoWidth: ow,
+                  videoHeight: oh,
+                });
+
+                drawAlignmentAssistantOverlay({
+                  ctx: oCtx,
+                  width: ow,
+                  height: oh,
+                  targetLandmarks: targetLms,
+                  sourceLandmarks: boundSource.landmarks,
+                  settings: currentSettings,
+                  metrics,
+                });
+
+                const prev = latestMetricsRef.current;
+                const changed =
+                  !prev ||
+                  prev.slotIndex !== metrics.slotIndex ||
+                  prev.sourceName !== metrics.sourceName ||
+                  Math.abs(prev.deltaXPx - metrics.deltaXPx) > 0.2 ||
+                  Math.abs(prev.deltaYPx - metrics.deltaYPx) > 0.2 ||
+                  Math.abs(prev.eyeRatio - metrics.eyeRatio) > 0.01 ||
+                  Math.abs(prev.rollDeg - metrics.rollDeg) > 0.2;
+
+                if (changed) {
+                  latestMetricsRef.current = metrics;
+                  setAlignmentMetrics(metrics);
+                }
+              }
+            } else if (latestMetricsRef.current !== null) {
+              latestMetricsRef.current = null;
+              setAlignmentMetrics(null);
             }
           }
         }
 
-        lastDrawnVideoTime = vTime;
-        if (!isLive) {
+        if (!isLive && !isStill && video) {
           setCurrentTime(video.currentTime);
         }
 
@@ -359,6 +489,7 @@ export default function App() {
       liveStreamRef.current.getTracks().forEach((t) => t.stop());
       liveStreamRef.current = null;
     }
+    targetImageRef.current = null;
     const video = videoRef.current;
     if (video) {
       video.pause();
@@ -367,9 +498,11 @@ export default function App() {
       video.load();
     }
     livePostProcessorRef.current.reset();
+    latestTrackedRef.current = { videoTime: -1, faces: [], colorStats: [] };
     faceLandmarkerService.resetVideoTimestamp();
     setIsPlaying(false);
     setCurrentTime(0);
+    setDetectedFacesCount(0);
   }, []);
 
   const attachSeekableVideo = useCallback(
@@ -429,6 +562,7 @@ export default function App() {
         url: params.url,
         isLiveCamera: false,
         isSample: params.isSample,
+        isStillImage: false,
         duration: video.duration,
         width: video.videoWidth || 1280,
         height: video.videoHeight || 720,
@@ -454,9 +588,57 @@ export default function App() {
     [isMuted, playbackRate, stopActiveStreams]
   );
 
-  const handleUploadVideoFile = async (file: File) => {
+  const handleUploadTargetMedia = async (file: File) => {
     try {
       const url = registerObjectUrl(URL.createObjectURL(file));
+      const isImageFile =
+        file.type.startsWith('image/') || /\.(jpe?g|png|webp|bmp|avif)$/i.test(file.name);
+
+      if (isImageFile) {
+        stopActiveStreams();
+        setStatusError(null);
+        setExportProgress(INITIAL_EXPORT_PROGRESS);
+
+        await faceLandmarkerService.ensureInitialized(settings.architecture.enableModelCache);
+
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('Could not load target photo'));
+          img.src = url;
+        });
+
+        const faces = await faceLandmarkerService.detectAllFacesInImage(img);
+        if (!colorSamplerRef.current) {
+          colorSamplerRef.current = new SkinColorSampler();
+        }
+        const sampler = colorSamplerRef.current;
+        const colorStats = faces.map((face) => sampler.sampleSkinStats(img, face));
+
+        targetImageRef.current = img;
+        latestTrackedRef.current = { videoTime: 0, faces, colorStats };
+        setDetectedFacesCount(faces.length);
+
+        if (faces.length === 0) {
+          setStatusError('No faces detected in uploaded target photo. Try a clearer front view.');
+        }
+
+        setVideoInfo({
+          name: file.name,
+          url,
+          isLiveCamera: false,
+          isSample: false,
+          isStillImage: true,
+          duration: 0,
+          width: img.naturalWidth || img.width || 1280,
+          height: img.naturalHeight || img.height || 720,
+          hasAudio: false,
+          fileSizeBytes: file.size,
+        });
+        return;
+      }
+
       await attachSeekableVideo({
         url,
         name: file.name,
@@ -464,7 +646,7 @@ export default function App() {
         fileSizeBytes: file.size,
       });
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'Failed to open video file');
+      setStatusError(err instanceof Error ? err.message : 'Failed to open target media file');
     }
   };
 
@@ -510,6 +692,7 @@ export default function App() {
         url: '',
         isLiveCamera: true,
         isSample: false,
+        isStillImage: false,
         duration: Infinity,
         width: video.videoWidth || 1280,
         height: video.videoHeight || 720,
@@ -528,15 +711,91 @@ export default function App() {
     setVideoInfo(null);
   };
 
+  const handleAssignSourceToActiveSlot = useCallback(
+    async (sourceId: string, name: string, url: string) => {
+      const loaded = await loadSourceIdentity(sourceId, name, url);
+      if (!loaded) return;
+
+      if (activeAssignSlotRef.current === 'all') {
+        setFallbackSourceId(sourceId);
+        setFaceSlotMap({});
+      } else {
+        const slot = activeAssignSlotRef.current;
+        setFaceSlotMap((prev) => ({ ...prev, [slot]: sourceId }));
+      }
+    },
+    [loadSourceIdentity]
+  );
+
+  const handleClearSlotAssignment = useCallback((slotIndex: number) => {
+    setFaceSlotMap((prev) => ({ ...prev, [slotIndex]: null }));
+  }, []);
+
   const handleUploadSourceFace = async (file: File) => {
     const url = registerObjectUrl(URL.createObjectURL(file));
-    setCustomSourceUrl(url);
-    await loadSourceFace('custom', url);
+    const id = `custom-${Date.now()}`;
+    const baseName = file.name.replace(/\.[^/.]+$/, '').slice(0, 18) || `Custom #${customPortraits.length + 1}`;
+    setCustomPortraits((prev) => [{ id, name: baseName, url }, ...prev]);
+    await handleAssignSourceToActiveSlot(id, baseName, url);
   };
+
+  const handleSnapAlign = useCallback(() => {
+    const metrics = latestMetricsRef.current;
+    if (!metrics) return;
+    setSettings((prev) => ({
+      ...prev,
+      offsetX: metrics.recommendedOffsetX,
+      offsetY: metrics.recommendedOffsetY,
+      scale: metrics.recommendedScale,
+    }));
+  }, []);
+
+  const handleBrushStroke = useCallback((normX: number, normY: number, displayWidth: number) => {
+    const vInfo = videoInfoRef.current;
+    const faces = latestTrackedRef.current.faces;
+    if (!vInfo || faces.length === 0) return;
+
+    const preferredSlot = activeAssignSlotRef.current === 'all' ? 0 : activeAssignSlotRef.current;
+    const faceIdx = preferredSlot < faces.length ? preferredSlot : 0;
+    const targetLms = faces[faceIdx] || faces[0];
+    const src =
+      resolveSourceForSlot(
+        faceIdx,
+        faceSlotMapRef.current,
+        fallbackSourceIdRef.current,
+        sourceRegistryRef.current
+      ) ||
+      (fallbackSourceIdRef.current ? sourceRegistryRef.current[fallbackSourceIdRef.current] : null);
+
+    if (!src || !targetLms) return;
+
+    const painted = faceMaskManagerRef.current.paintAtNormalizedPoint({
+      normX,
+      normY,
+      targetLandmarks: targetLms,
+      sourceLandmarks: src.landmarks,
+      settings: settingsRef.current,
+      videoWidth: vInfo.width,
+      videoHeight: vInfo.height,
+      brushRadiusPx: maskBrushRef.current.size,
+      viewportDisplayWidth: displayWidth,
+      softness: maskBrushRef.current.softness,
+      mode: maskBrushRef.current.mode,
+    });
+
+    if (painted) {
+      setMaskHasEdits(faceMaskManagerRef.current.hasUserEdits());
+    }
+  }, []);
+
+  const handleResetMask = useCallback(() => {
+    faceMaskManagerRef.current.reset();
+    setMaskHasEdits(false);
+  }, []);
 
   const handleTogglePlay = async () => {
     const video = videoRef.current;
-    if (!video || !videoInfo || videoInfo.isLiveCamera) return;
+    if (!video || !videoInfo || videoInfo.isLiveCamera || videoInfo.isStillImage) return;
     if (video.paused) {
       try {
         await video.play();
@@ -552,7 +811,7 @@ export default function App() {
 
   const handleStepFrame = (deltaFrames: number) => {
     const video = videoRef.current;
-    if (!video || !videoInfo || videoInfo.isLiveCamera) return;
+    if (!video || !videoInfo || videoInfo.isLiveCamera || videoInfo.isStillImage) return;
     if (!video.paused) {
       video.pause();
       setIsPlaying(false);
@@ -565,7 +824,7 @@ export default function App() {
 
   const handleSeek = (time: number) => {
     const video = videoRef.current;
-    if (!video || !videoInfo || videoInfo.isLiveCamera) return;
+    if (!video || !videoInfo || videoInfo.isLiveCamera || videoInfo.isStillImage) return;
     video.currentTime = time;
     setCurrentTime(time);
   };
@@ -585,10 +844,29 @@ export default function App() {
     }
   };
 
-  const handleStartExport = () => {
-    if (!videoInfo || videoInfo.isLiveCamera || !sourceIdentity) return;
+  const handleDownloadStillImage = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !videoInfo?.isStillImage) return;
 
-    // Pause live preview playback so GPU focuses cleanly on export render
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const url = registerObjectUrl(URL.createObjectURL(blob));
+        const baseName = videoInfo.name.replace(/\.[^/.]+$/, '') || 'swapped_photo';
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${baseName}_swapped.png`;
+        link.click();
+      },
+      'image/png',
+      1.0
+    );
+  };
+
+  const handleStartExport = () => {
+    if (!videoInfo || videoInfo.isLiveCamera || videoInfo.isStillImage) return;
+    if (Object.keys(sourceRegistry).length === 0) return;
+
     if (videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
       setIsPlaying(false);
@@ -613,11 +891,11 @@ export default function App() {
       sourceHeight: videoInfo.height,
       sourceDuration: videoInfo.duration,
       hasAudio: videoInfo.hasAudio,
-      sourceImage: sourceIdentity.image,
-      sourceLandmarks: sourceIdentity.landmarks,
-      topology: sourceIdentity.topology,
-      srcColorStats: sourceIdentity.colorStats,
-      selectedFaceIndex,
+      sourceRegistry,
+      faceSlotMap,
+      fallbackSourceId,
+      maskCanvas: faceMaskManagerRef.current.getCanvas(),
+      maskVersion: faceMaskManagerRef.current.getVersion(),
       settings,
       config: exportConfig,
       onProgress: (state) => {
@@ -637,57 +915,74 @@ export default function App() {
     refreshCacheStats();
   };
 
+  const [mobilePanel, setMobilePanel] = useState<'media' | 'adjust' | 'smooth' | 'export'>('media');
+
   const hasSeekableVideo = Boolean(
-    videoInfo && !videoInfo.isLiveCamera && Number.isFinite(videoInfo.duration) && videoInfo.duration > 0
+    videoInfo &&
+      !videoInfo.isLiveCamera &&
+      !videoInfo.isStillImage &&
+      Number.isFinite(videoInfo.duration) &&
+      videoInfo.duration > 0
   );
+  const hasExportableMedia = Boolean(hasSeekableVideo || videoInfo?.isStillImage);
+  const hasAnySourceFace = Object.keys(sourceRegistry).length > 0;
   const isExporting =
     exportProgress.status === 'rendering' || exportProgress.status === 'paused';
 
+  const handleMobileTabChange = (panel: 'media' | 'adjust' | 'smooth' | 'export') => {
+    setMobilePanel(panel);
+    if (panel !== 'media') {
+      setInspectorTab(panel);
+    }
+  };
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0b0d11] text-[#eef1f6] overflow-hidden">
+    <div className="min-h-[100dvh] lg:h-screen w-full flex flex-col bg-[#090a0d] text-[#eef0f4] lg:overflow-hidden">
       {/* Offscreen video decoder element */}
       <video
         ref={videoRef}
         playsInline
         crossOrigin="anonymous"
         onEnded={() => setIsPlaying(false)}
-        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+        className="fixed bottom-0 right-0 w-2 h-2 opacity-[0.01] pointer-events-none -z-10"
       />
 
       <input
         ref={topUploadInputRef}
         type="file"
-        accept="video/*"
+        accept="video/*,image/*"
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) handleUploadVideoFile(file);
+          if (file) handleUploadTargetMedia(file);
           e.target.value = '';
         }}
       />
 
       <TopBar
-        hasSeekableVideo={hasSeekableVideo}
+        hasSeekableVideo={hasExportableMedia}
         isExporting={isExporting}
         onPrimaryAction={() => {
-          if (hasSeekableVideo) {
+          if (hasExportableMedia) {
             setInspectorTab('export');
+            setMobilePanel('export');
           } else {
             topUploadInputRef.current?.click();
           }
         }}
         onFocusFaceLibrary={() => {
+          setMobilePanel('media');
           faceLibraryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }}
         onOpenModal={(topic) => setModalTopic(topic)}
         onResetWorkspaceFocus={() => {
-          setInspectorTab('blend');
+          setInspectorTab('adjust');
           setModalTopic(null);
         }}
       />
 
       {statusError && (
-        <div className="px-6 py-2 bg-red-500/15 border-b border-red-500/30 flex items-center justify-between text-xs text-red-200 shrink-0">
+        <div className="px-5 py-2 bg-red-500/15 border-b border-red-500/30 flex items-center justify-between text-xs text-red-200 shrink-0">
           <span>{statusError}</span>
           <button
             type="button"
@@ -699,113 +994,172 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-        <LeftSourceSidebar
-          videoInfo={videoInfo}
-          isLoadingSample={isLoadingSample}
-          isLiveCamera={Boolean(videoInfo?.isLiveCamera)}
-          selectedSourceId={selectedSourceId}
-          customSourceUrl={customSourceUrl}
-          sourceFaceCount={sourceIdentity?.landmarks.length || null}
-          sourceDetecting={sourceDetecting}
-          sourceError={sourceError}
-          detectedVideoFacesCount={detectedFacesCount}
-          selectedFaceIndex={selectedFaceIndex}
-          faceLibraryRef={faceLibraryRef}
-          onUploadVideoFile={handleUploadVideoFile}
-          onStartLiveCamera={handleStartLiveCamera}
-          onStopLiveCamera={handleStopLiveCamera}
-          onLoadSampleClip={handleLoadSampleClip}
-          onSelectPresetFace={(id, url) => loadSourceFace(id, url)}
-          onUploadSourceFace={handleUploadSourceFace}
-          onSelectTargetFaceIndex={setSelectedFaceIndex}
-        />
+      <main className="flex-1 lg:min-h-0 flex flex-col lg:flex-row lg:overflow-hidden">
+        {/* Preview Stage: First on mobile/Android, Center on Desktop */}
+        <div className="order-1 lg:order-2 flex-1 min-w-0 flex flex-col lg:min-h-0">
+          <PreviewViewport
+            videoInfo={videoInfo}
+            viewMode={viewMode}
+            splitRatio={splitRatio}
+            isPlaying={isPlaying}
+            isMuted={isMuted}
+            playbackRate={playbackRate}
+            currentTime={currentTime}
+            liveFps={liveFps}
+            detectedFacesCount={detectedFacesCount}
+            isLoadingSample={isLoadingSample}
+            exportConfig={exportConfig}
+            maskBrush={maskBrush}
+            maskHasEdits={maskHasEdits}
+            showAlignmentAssistant={showAlignmentAssistant}
+            alignmentMetrics={alignmentMetrics}
+            canvasRef={canvasRef}
+            overlayCanvasRef={overlayCanvasRef}
+            onChangeViewMode={setViewMode}
+            onChangeSplitRatio={setSplitRatio}
+            onChangeMaskBrush={setMaskBrush}
+            onToggleAlignmentAssistant={() => setShowAlignmentAssistant((v) => !v)}
+            onSnapAlign={handleSnapAlign}
+            onBrushStroke={handleBrushStroke}
+            onResetMask={handleResetMask}
+            onTogglePlay={handleTogglePlay}
+            onStepFrame={handleStepFrame}
+            onToggleMute={handleToggleMute}
+            onChangePlaybackRate={handleChangePlaybackRate}
+            onSeek={handleSeek}
+            onSetInPoint={() => {
+              if (!videoInfo) return;
+              setExportConfig((prev) => ({
+                ...prev,
+                useTrimRange: true,
+                inTime: currentTime,
+                outTime: Math.max(currentTime + 0.5, prev.outTime || videoInfo.duration),
+              }));
+            }}
+            onSetOutPoint={() => {
+              if (!videoInfo) return;
+              setExportConfig((prev) => ({
+                ...prev,
+                useTrimRange: true,
+                inTime: Math.min(prev.inTime, Math.max(0, currentTime - 0.5)),
+                outTime: currentTime,
+              }));
+            }}
+            onClearTrimRange={() => {
+              setExportConfig((prev) => ({
+                ...prev,
+                useTrimRange: false,
+                inTime: 0,
+                outTime: videoInfo?.duration || 0,
+              }));
+            }}
+            onUploadVideoFile={handleUploadTargetMedia}
+            onStartLiveCamera={handleStartLiveCamera}
+            onLoadSampleClip={handleLoadSampleClip}
+          />
+        </div>
 
-        <PreviewViewport
-          videoInfo={videoInfo}
-          viewMode={viewMode}
-          splitRatio={splitRatio}
-          isPlaying={isPlaying}
-          isMuted={isMuted}
-          playbackRate={playbackRate}
-          currentTime={currentTime}
-          liveFps={liveFps}
-          detectedFacesCount={detectedFacesCount}
-          isLoadingSample={isLoadingSample}
-          exportConfig={exportConfig}
-          canvasRef={canvasRef}
-          overlayCanvasRef={overlayCanvasRef}
-          onChangeViewMode={setViewMode}
-          onChangeSplitRatio={setSplitRatio}
-          onTogglePlay={handleTogglePlay}
-          onStepFrame={handleStepFrame}
-          onToggleMute={handleToggleMute}
-          onChangePlaybackRate={handleChangePlaybackRate}
-          onSeek={handleSeek}
-          onSetInPoint={() => {
-            if (!videoInfo) return;
-            setExportConfig((prev) => ({
-              ...prev,
-              useTrimRange: true,
-              inTime: currentTime,
-              outTime: Math.max(currentTime + 0.5, prev.outTime || videoInfo.duration),
-            }));
-          }}
-          onSetOutPoint={() => {
-            if (!videoInfo) return;
-            setExportConfig((prev) => ({
-              ...prev,
-              useTrimRange: true,
-              inTime: Math.min(prev.inTime, Math.max(0, currentTime - 0.5)),
-              outTime: currentTime,
-            }));
-          }}
-          onClearTrimRange={() => {
-            setExportConfig((prev) => ({
-              ...prev,
-              useTrimRange: false,
-              inTime: 0,
-              outTime: videoInfo?.duration || 0,
-            }));
-          }}
-          onUploadVideoFile={handleUploadVideoFile}
-          onStartLiveCamera={handleStartLiveCamera}
-          onLoadSampleClip={handleLoadSampleClip}
-        />
+        {/* Mobile/Android Panel Switcher Bar (hidden on desktop) */}
+        <div className="order-2 lg:hidden px-3 py-2 bg-[#0c0e12] border-t border-b border-white/[0.07] shrink-0">
+          <div className="grid grid-cols-4 gap-1 p-1 bg-[#151820] rounded border border-white/[0.06]">
+            {(
+              [
+                { id: 'media', label: 'Media' },
+                { id: 'adjust', label: 'Adjust' },
+                { id: 'smooth', label: 'Smooth' },
+                { id: 'export', label: 'Export' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => handleMobileTabChange(tab.id)}
+                className={`py-2 text-xs font-medium rounded-sm transition-colors cursor-pointer ${
+                  mobilePanel === tab.id
+                    ? 'bg-[#262b38] text-white'
+                    : 'text-[#8b93a2] hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
-        <RightInspector
-          activeTab={inspectorTab}
-          onChangeTab={setInspectorTab}
-          settings={settings}
-          onChangeSettings={setSettings}
-          onResetBlend={() =>
-            setSettings((prev) => ({
-              ...DEFAULT_SWAP_SETTINGS,
-              postProcess: prev.postProcess,
-              architecture: prev.architecture,
-            }))
-          }
-          onResetTemporal={() =>
-            setSettings((prev) => ({
-              ...prev,
-              temporalSmoothing: DEFAULT_POST_PROCESS.jitterSuppression,
-              postProcess: DEFAULT_POST_PROCESS,
-            }))
-          }
-          cacheStats={cacheStats}
-          onClearCaches={handleClearCaches}
-          videoInfo={videoInfo}
-          hasSourceFace={Boolean(sourceIdentity)}
-          exportConfig={exportConfig}
-          onChangeExportConfig={setExportConfig}
-          exportProgress={exportProgress}
-          onStartExport={handleStartExport}
-          onPauseExport={() => exportControllerRef.current?.pause()}
-          onResumeExport={() => exportControllerRef.current?.resume()}
-          onStopAndSaveExport={() => exportControllerRef.current?.stopAndSave()}
-          onCancelExport={() => exportControllerRef.current?.cancel()}
-          onResetExportState={() => setExportProgress(INITIAL_EXPORT_PROGRESS)}
-        />
+        {/* Left Media Rail */}
+        <div
+          className={`order-3 lg:order-1 w-full lg:w-auto lg:flex lg:min-h-0 ${
+            mobilePanel === 'media' ? 'flex' : 'hidden'
+          }`}
+        >
+          <LeftSourceSidebar
+            videoInfo={videoInfo}
+            isLoadingSample={isLoadingSample}
+            isLiveCamera={Boolean(videoInfo?.isLiveCamera)}
+            activeAssignSlot={activeAssignSlot}
+            fallbackSourceId={fallbackSourceId}
+            faceSlotMap={faceSlotMap}
+            customPortraits={customPortraits}
+            sourceRegistry={sourceRegistry}
+            sourceDetecting={sourceDetecting}
+            sourceError={sourceError}
+            detectedVideoFacesCount={detectedFacesCount}
+            faceLibraryRef={faceLibraryRef}
+            onUploadVideoFile={handleUploadTargetMedia}
+            onStartLiveCamera={handleStartLiveCamera}
+            onStopLiveCamera={handleStopLiveCamera}
+            onLoadSampleClip={handleLoadSampleClip}
+            onAssignSourceToActiveSlot={handleAssignSourceToActiveSlot}
+            onUploadSourceFace={handleUploadSourceFace}
+            onSelectAssignSlot={setActiveAssignSlot}
+            onClearSlotAssignment={handleClearSlotAssignment}
+          />
+        </div>
+
+        {/* Right Inspector */}
+        <div
+          className={`order-4 lg:order-3 w-full lg:w-auto lg:flex lg:min-h-0 ${
+            mobilePanel !== 'media' ? 'flex' : 'hidden'
+          }`}
+        >
+          <RightInspector
+            activeTab={inspectorTab}
+            onChangeTab={(tab) => {
+              setInspectorTab(tab);
+              setMobilePanel(tab);
+            }}
+            settings={settings}
+            onChangeSettings={setSettings}
+            onResetAdjust={() =>
+              setSettings((prev) => ({
+                ...DEFAULT_SWAP_SETTINGS,
+                postProcess: prev.postProcess,
+                architecture: prev.architecture,
+              }))
+            }
+            onResetTemporal={() =>
+              setSettings((prev) => ({
+                ...prev,
+                temporalSmoothing: DEFAULT_POST_PROCESS.jitterSuppression,
+                postProcess: DEFAULT_POST_PROCESS,
+              }))
+            }
+            cacheStats={cacheStats}
+            onClearCaches={handleClearCaches}
+            videoInfo={videoInfo}
+            hasSourceFace={hasAnySourceFace}
+            exportConfig={exportConfig}
+            onChangeExportConfig={setExportConfig}
+            exportProgress={exportProgress}
+            onStartExport={handleStartExport}
+            onDownloadStillImage={handleDownloadStillImage}
+            onPauseExport={() => exportControllerRef.current?.pause()}
+            onResumeExport={() => exportControllerRef.current?.resume()}
+            onStopAndSaveExport={() => exportControllerRef.current?.stopAndSave()}
+            onCancelExport={() => exportControllerRef.current?.cancel()}
+            onResetExportState={() => setExportProgress(INITIAL_EXPORT_PROGRESS)}
+          />
+        </div>
       </main>
 
       <InfoModal topic={modalTopic} onClose={() => setModalTopic(null)} />
