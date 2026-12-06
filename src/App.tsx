@@ -25,6 +25,7 @@ import { buildFaceMeshTopology, type FaceMeshTopology } from './engine/faceMeshT
 import { FaceLibraryStorage, type StoredRenderHistoryItem } from './engine/faceLibraryStorage';
 import { modelCache } from './engine/modelCache';
 import { generateSampleStudioVideo } from './engine/sampleVideoGenerator';
+import { MotionExpressionEngine } from './engine/motionExpressionEngine';
 import { TemporalPostProcessor } from './engine/temporalPostProcessor';
 import { startUnlimitedVideoExport, type ExportJobController } from './engine/videoExporter';
 import {
@@ -39,14 +40,17 @@ import {
   DEFAULT_SWAP_SETTINGS,
   type AlignmentMetrics,
   type AutoCalibrationSummary,
+  type AutoCaptureItem,
   type CacheStats,
   type ExportConfig,
   type ExportProgressState,
   type ExtractedTargetFace,
   type FaceSlotBinding,
   type FaceSlotMap,
+  type LiveTrackingTelemetry,
   type LoadedSourceIdentity,
   type MaskBrushSettings,
+  type MotionLevel,
   type NormalizedLandmark,
   type SwapSettings,
   type VideoSourceInfo,
@@ -102,6 +106,7 @@ export default function App() {
   const colorSamplerRef = useRef<SkinColorSampler | null>(null);
   const faceMaskManagerRef = useRef<FaceMaskManager>(new FaceMaskManager());
   const livePostProcessorRef = useRef<TemporalPostProcessor>(new TemporalPostProcessor());
+  const motionEngineRef = useRef<MotionExpressionEngine>(new MotionExpressionEngine());
   const exportControllerRef = useRef<ExportJobController | null>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
   const targetImageRef = useRef<HTMLImageElement | null>(null);
@@ -142,6 +147,9 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [liveFps, setLiveFps] = useState(0);
   const [detectedFacesCount, setDetectedFacesCount] = useState(0);
+  const [autoCaptureEnabled, setAutoCaptureEnabled] = useState(true);
+  const [autoCaptures, setAutoCaptures] = useState<AutoCaptureItem[]>([]);
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveTrackingTelemetry | null>(null);
 
   // Multi-face source registry & per-face slot bindings
   const [sourceRegistry, setSourceRegistry] = useState<Record<string, LoadedSourceIdentity>>({});
@@ -193,6 +201,9 @@ export default function App() {
   const renderHistoryRef = useRef(renderHistory);
   const activeParentByProjectRef = useRef(activeParentByProject);
   const lastAiSummaryRef = useRef<string | undefined>(undefined);
+  const autoCaptureEnabledRef = useRef(autoCaptureEnabled);
+  const capturePendingRef = useRef(false);
+  const lastTelemetryUpdateRef = useRef(0);
 
   settingsRef.current = settings;
   maskBrushRef.current = maskBrush;
@@ -208,6 +219,45 @@ export default function App() {
   hasManualOverrideRef.current = hasManualOverride;
   renderHistoryRef.current = renderHistory;
   activeParentByProjectRef.current = activeParentByProject;
+  autoCaptureEnabledRef.current = autoCaptureEnabled;
+
+  const captureSwappedCanvasFrame = useCallback(
+    (meta: {
+      timestampSec: number;
+      triggerReason: string;
+      expressionLabel: string;
+      matchScore: number;
+      motionLevel: MotionLevel;
+    }) => {
+      const canvas = canvasRef.current;
+      if (!canvas || capturePendingRef.current) return;
+      capturePendingRef.current = true;
+
+      canvas.toBlob(
+        (blob) => {
+          capturePendingRef.current = false;
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          createdObjectUrlsRef.current.push(url);
+          const item: AutoCaptureItem = {
+            id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            imageUrl: url,
+            timestampSec: meta.timestampSec,
+            capturedAt: Date.now(),
+            triggerReason: meta.triggerReason,
+            expressionLabel: meta.expressionLabel,
+            matchScore: meta.matchScore,
+            motionLevel: meta.motionLevel,
+            savedToHistory: false,
+          };
+          setAutoCaptures((prev) => [item, ...prev].slice(0, 24));
+        },
+        'image/png',
+        0.95
+      );
+    },
+    []
+  );
 
   const saveVersionedHistoryItem = useCallback(
     async (base: Omit<StoredRenderHistoryItem, 'projectKey' | 'parentId' | 'versionLabel' | 'settingsSnapshot' | 'faceSlotMapSnapshot' | 'fallbackSourceIdSnapshot'> & { projectKey?: string }) => {
@@ -518,6 +568,7 @@ export default function App() {
 
         let faces = latestTrackedRef.current.faces;
         let colorStats = latestTrackedRef.current.colorStats;
+        let isCoasting = false;
 
         if (!isStill && video) {
           const isPausedStaticFrame =
@@ -549,6 +600,7 @@ export default function App() {
 
             faces = stabilized.faces;
             colorStats = stabilized.colorStats;
+            isCoasting = stabilized.isCoasting;
             latestTrackedRef.current = { videoTime: vTime, faces, colorStats };
             setDetectedFacesCount((prev) => (prev !== faces.length ? faces.length : prev));
           }
@@ -616,6 +668,29 @@ export default function App() {
           };
         });
 
+        const isPlaybackRunning =
+          !isStill && Boolean(isLive || (video && !video.paused && !video.ended));
+
+        const primaryBinding = faceBindings.find((b): b is FaceSlotBinding => b !== null) ?? null;
+        const motionEval = motionEngineRef.current.evaluateFrame({
+          faces,
+          srcColorStats: primaryBinding?.srcColorStats ?? null,
+          dstColorStats: colorStats[0] ?? null,
+          baseSettings: effectiveSettings,
+          timestampSec: vTime,
+          isCoasting,
+          autoCaptureActive: autoCaptureEnabledRef.current && viewModeRef.current !== 'original',
+          isPlaybackRunning,
+        });
+
+        effectiveSettings = motionEval.adaptedSettings;
+
+        const nowTelemetryMs = performance.now();
+        if (nowTelemetryMs - lastTelemetryUpdateRef.current >= 220) {
+          lastTelemetryUpdateRef.current = nowTelemetryMs;
+          setLiveTelemetry(motionEval.telemetry);
+        }
+
         renderer.syncMaskCanvas(
           faceMaskManagerRef.current.getCanvas(),
           faceMaskManagerRef.current.getVersion()
@@ -631,6 +706,16 @@ export default function App() {
           splitRatio: splitRatioRef.current,
           showMaskTint: brush.active && brush.showOverlay,
         });
+
+        if (motionEval.shouldCapture && primaryBinding) {
+          captureSwappedCanvasFrame({
+            timestampSec: vTime,
+            triggerReason: motionEval.captureReason,
+            expressionLabel: motionEval.telemetry.expressionLabel,
+            matchScore: motionEval.telemetry.matchScore,
+            motionLevel: motionEval.telemetry.motionLevel,
+          });
+        }
 
         if (overlayCanvasRef.current) {
           const oCtx = overlayCanvasRef.current.getContext('2d');
@@ -721,7 +806,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [videoInfo, activeTab, refreshCacheStats]);
+  }, [videoInfo, activeTab, refreshCacheStats, captureSwappedCanvasFrame]);
 
   const stopActiveStreams = useCallback(() => {
     extractionAbortRef.current?.abort();
@@ -743,11 +828,13 @@ export default function App() {
       video.load();
     }
     livePostProcessorRef.current.reset();
+    motionEngineRef.current.reset();
     latestTrackedRef.current = { videoTime: -1, faces: [], colorStats: [] };
     faceLandmarkerService.resetVideoTimestamp();
     setIsPlaying(false);
     setCurrentTime(0);
     setDetectedFacesCount(0);
+    setLiveTelemetry(null);
     setExtractedFaces([]);
     setFaceSlotMap({});
     setActiveAssignSlot('all');
@@ -1315,6 +1402,66 @@ export default function App() {
     }
   };
 
+  const handleManualCaptureNow = useCallback(() => {
+    const vInfo = videoInfoRef.current;
+    if (!vInfo || !canvasRef.current) return;
+    const tSec = vInfo.isStillImage ? 0 : videoRef.current?.currentTime || 0;
+    captureSwappedCanvasFrame({
+      timestampSec: tSec,
+      triggerReason: 'Manual Snap',
+      expressionLabel: liveTelemetry?.expressionLabel || 'Snapshot',
+      matchScore: liveTelemetry?.matchScore || 95,
+      motionLevel: liveTelemetry?.motionLevel || 'Steady',
+    });
+  }, [captureSwappedCanvasFrame, liveTelemetry]);
+
+  const handleDownloadAutoCapture = useCallback((item: AutoCaptureItem) => {
+    const cleanExp = item.expressionLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase();
+    const a = document.createElement('a');
+    a.href = item.imageUrl;
+    a.download = `swappy_${cleanExp}_${item.matchScore}pct.png`;
+    a.click();
+  }, []);
+
+  const handleSaveAutoCaptureToHistory = useCallback(
+    async (item: AutoCaptureItem) => {
+      const title = `${videoInfoRef.current?.name || 'Motion Capture'} (${item.expressionLabel})`;
+      const projectKey = deriveProjectKey(videoInfoRef.current?.name || 'Motion Capture');
+      const receipt = await AiServerClient.createRenderJob({
+        title,
+        projectKey,
+        mode: 'photo',
+        aiCalibrated: true,
+      });
+      if (receipt) {
+        await AiServerClient.updateRenderJob(receipt.id, {
+          status: 'completed',
+          framesRendered: 1,
+          estimatedFps: 60,
+        });
+      }
+      await saveVersionedHistoryItem({
+        id: receipt?.id || `autocap-${item.id}`,
+        title,
+        projectKey,
+        mode: 'photo',
+        thumbnailUrl: item.imageUrl,
+        outputUrl: item.imageUrl,
+        createdAt: item.capturedAt,
+        c2paSignature: receipt?.c2paSignature,
+        aiCalibrationSummary: `${item.triggerReason} · ${item.matchScore}% Face Match (${item.motionLevel})`,
+      });
+      setAutoCaptures((prev) =>
+        prev.map((c) => (c.id === item.id ? { ...c, savedToHistory: true } : c))
+      );
+    },
+    [saveVersionedHistoryItem]
+  );
+
+  const handleClearAutoCaptures = useCallback(() => {
+    setAutoCaptures([]);
+  }, []);
+
   const handleDownloadStillImage = () => {
     const canvas = canvasRef.current;
     if (!canvas || !videoInfo?.isStillImage) return;
@@ -1642,11 +1789,19 @@ export default function App() {
               extractedFacesCount={extractedFaces.length}
               isScanningFaces={isScanningFaces}
               scanProgress={scanProgress}
+              autoCaptureEnabled={autoCaptureEnabled}
+              liveTelemetry={liveTelemetry}
+              autoCaptures={autoCaptures}
               canvasRef={canvasRef}
               overlayCanvasRef={overlayCanvasRef}
               onChangeViewMode={setViewMode}
               onChangeSplitRatio={setSplitRatio}
               onChangeMaskBrush={setMaskBrush}
+              onToggleAutoCapture={() => setAutoCaptureEnabled((v) => !v)}
+              onManualCaptureNow={handleManualCaptureNow}
+              onDownloadAutoCapture={handleDownloadAutoCapture}
+              onSaveAutoCaptureToHistory={handleSaveAutoCaptureToHistory}
+              onClearAutoCaptures={handleClearAutoCaptures}
               onToggleAlignmentAssistant={() => setShowAlignmentAssistant((v) => !v)}
               onOpenReplacementPicker={() => setShowReplacementPicker(true)}
               onSnapAlign={handleSnapAlign}

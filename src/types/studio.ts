@@ -227,3 +227,25 @@ export interface NormalizedLandmark {
   y: number;
   z: number;
 }
+
+export type MotionLevel = 'Steady' | 'Running' | 'Vibration';
+
+export interface LiveTrackingTelemetry {
+  matchScore: number;
+  expressionLabel: string;
+  motionLevel: MotionLevel;
+  vibrationLevel: number;
+  isCoasting: boolean;
+}
+
+export interface AutoCaptureItem {
+  id: string;
+  imageUrl: string;
+  timestampSec: number;
+  capturedAt: number;
+  triggerReason: string;
+  expressionLabel: string;
+  matchScore: number;
+  motionLevel: MotionLevel;
+  savedToHistory?: boolean;
+}

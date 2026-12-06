@@ -1,9 +1,14 @@
 import React, { useRef, useState } from 'react';
 import {
+  Activity,
+  Aperture,
+  BookmarkCheck,
+  BookmarkPlus,
   Camera,
   ChevronLeft,
   ChevronRight,
   Crosshair,
+  Download,
   Eraser,
   Eye,
   Film,
@@ -12,6 +17,7 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Trash2,
   Upload,
   Users,
   Volume2,
@@ -21,7 +27,9 @@ import { SAMPLE_TARGET_STILL_URL } from '../engine/faceConstants';
 import { formatTimecode } from '../engine/timeFormat';
 import type {
   AlignmentMetrics,
+  AutoCaptureItem,
   ExportConfig,
+  LiveTrackingTelemetry,
   MaskBrushSettings,
   VideoSourceInfo,
   ViewMode,
@@ -46,11 +54,19 @@ interface PreviewViewportProps {
   extractedFacesCount: number;
   isScanningFaces: boolean;
   scanProgress: { scanned: number; total: number } | null;
+  autoCaptureEnabled: boolean;
+  liveTelemetry: LiveTrackingTelemetry | null;
+  autoCaptures: AutoCaptureItem[];
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   overlayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   onChangeViewMode: (mode: ViewMode) => void;
   onChangeSplitRatio: (ratio: number) => void;
   onChangeMaskBrush: (next: MaskBrushSettings) => void;
+  onToggleAutoCapture: () => void;
+  onManualCaptureNow: () => void;
+  onDownloadAutoCapture: (item: AutoCaptureItem) => void;
+  onSaveAutoCaptureToHistory: (item: AutoCaptureItem) => void;
+  onClearAutoCaptures: () => void;
   onToggleAlignmentAssistant: () => void;
   onOpenReplacementPicker: () => void;
   onSnapAlign: () => void;
@@ -95,11 +111,19 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
   extractedFacesCount,
   isScanningFaces,
   scanProgress,
+  autoCaptureEnabled,
+  liveTelemetry,
+  autoCaptures,
   canvasRef,
   overlayCanvasRef,
   onChangeViewMode,
   onChangeSplitRatio,
   onChangeMaskBrush,
+  onToggleAutoCapture,
+  onManualCaptureNow,
+  onDownloadAutoCapture,
+  onSaveAutoCaptureToHistory,
+  onClearAutoCaptures,
   onToggleAlignmentAssistant,
   onOpenReplacementPicker,
   onSnapAlign,
@@ -258,6 +282,33 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
             <span>Mask Brush</span>
           </button>
 
+          {/* Auto-Capture Motion & Expression Toggle */}
+          <button
+            type="button"
+            disabled={!videoInfo || videoInfo.isStillImage}
+            onClick={onToggleAutoCapture}
+            title="Automatically capture sharp expression and motion frames while keeping face lock"
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+              autoCaptureEnabled && videoInfo && !videoInfo.isStillImage
+                ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-200'
+                : 'bg-[#151820] border-white/[0.06] text-[#a3abb8] hover:text-white'
+            }`}
+          >
+            <Aperture
+              className={`w-3 h-3 ${
+                autoCaptureEnabled && videoInfo && !videoInfo.isStillImage
+                  ? 'text-emerald-400'
+                  : ''
+              }`}
+            />
+            <span>Auto-Capture</span>
+            {autoCaptures.length > 0 && (
+              <span className="font-mono text-[10px] text-emerald-300 tabular-nums">
+                {autoCaptures.length}
+              </span>
+            )}
+          </button>
+
           {maskBrush.active && videoInfo && (
             <div className="flex flex-wrap items-center gap-2 pl-2 border-l border-white/[0.08]">
               <div className="flex items-center gap-0.5 p-0.5 bg-[#151820] rounded border border-white/[0.06]">
@@ -352,6 +403,28 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
         <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-[#7e8796] tabular-nums whitespace-nowrap">
           {videoInfo ? (
             <>
+              {!videoInfo.isStillImage && liveTelemetry && liveTelemetry.matchScore > 0 && (
+                <>
+                  <span className="text-emerald-300">
+                    {liveTelemetry.matchScore}% match
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#c5cbd6]">{liveTelemetry.expressionLabel}</span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={
+                      liveTelemetry.motionLevel === 'Vibration'
+                        ? 'text-amber-300'
+                        : liveTelemetry.motionLevel === 'Running'
+                          ? 'text-sky-300'
+                          : 'text-[#8b93a2]'
+                    }
+                  >
+                    {liveTelemetry.motionLevel}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
               <span>
                 {videoInfo.width}×{videoInfo.height}
               </span>
@@ -612,6 +685,136 @@ export const PreviewViewport: React.FC<PreviewViewportProps> = ({
           </div>
         )}
       </div>
+
+      {/* Motion & Expression Auto-Capture Strip */}
+      {((videoInfo && !videoInfo.isStillImage && autoCaptureEnabled) || autoCaptures.length > 0) && (
+        <div className="border-t border-white/[0.07] bg-[#0a0c10] px-3 sm:px-4 py-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums min-w-0">
+              <Activity
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  autoCaptureEnabled ? 'text-emerald-400' : 'text-[#6d7583]'
+                }`}
+              />
+              {liveTelemetry && liveTelemetry.matchScore > 0 ? (
+                <span className="truncate text-[#a3abb8]">
+                  <span className="text-emerald-300">Match {liveTelemetry.matchScore}%</span>
+                  <span className="mx-1.5 text-[#4f5664]">·</span>
+                  <span className="text-[#e5e8ee]">{liveTelemetry.expressionLabel}</span>
+                  <span className="mx-1.5 text-[#4f5664]">·</span>
+                  <span
+                    className={
+                      liveTelemetry.motionLevel === 'Vibration'
+                        ? 'text-amber-300'
+                        : liveTelemetry.motionLevel === 'Running'
+                          ? 'text-sky-300'
+                          : 'text-[#8b93a2]'
+                    }
+                  >
+                    {liveTelemetry.motionLevel}
+                  </span>
+                </span>
+              ) : (
+                <span className="truncate text-[#7e8796]">
+                  {autoCaptureEnabled
+                    ? 'Auto-Capture active — snapping expression & motion transitions'
+                    : `Auto-Capture paused · ${autoCaptures.length} captured`}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {videoInfo && !videoInfo.isStillImage && (
+                <button
+                  type="button"
+                  onClick={onManualCaptureNow}
+                  disabled={detectedFacesCount === 0}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.08] text-[11px] font-medium text-[#d5dbe6] hover:text-white transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Aperture className="w-3 h-3 text-emerald-300" />
+                  <span>Snap</span>
+                </button>
+              )}
+              {autoCaptures.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearAutoCaptures}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#151820] hover:bg-[#1e222d] border border-white/[0.08] text-[11px] font-medium text-[#9aa3b2] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {autoCaptures.length > 0 && (
+            <div className="flex items-center gap-2 overflow-x-auto studio-scroll pt-2 pb-0.5">
+              {autoCaptures.map((item) => (
+                <div
+                  key={item.id}
+                  title={item.triggerReason}
+                  className="w-36 sm:w-40 shrink-0 rounded border border-white/[0.08] bg-[#12151c] overflow-hidden relative group"
+                >
+                  <img
+                    src={item.imageUrl}
+                    alt={`${item.expressionLabel} at ${item.matchScore}% match`}
+                    className="w-full h-16 object-cover block bg-black"
+                  />
+
+                  <div className="absolute top-1 right-1 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onDownloadAutoCapture(item)}
+                      title="Download captured frame PNG"
+                      aria-label="Download captured frame PNG"
+                      className="p-1 rounded bg-black/75 hover:bg-black text-[#e5e8ee] hover:text-white border border-white/[0.14] transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSaveAutoCaptureToHistory(item)}
+                      title={item.savedToHistory ? 'Saved to Render History' : 'Save to Render History'}
+                      aria-label={item.savedToHistory ? 'Saved to Render History' : 'Save to Render History'}
+                      className={`p-1 rounded bg-black/75 hover:bg-black border transition-colors cursor-pointer ${
+                        item.savedToHistory
+                          ? 'border-emerald-400/60 text-emerald-300'
+                          : 'border-white/[0.14] text-[#e5e8ee] hover:text-white'
+                      }`}
+                    >
+                      {item.savedToHistory ? (
+                        <BookmarkCheck className="w-3 h-3" />
+                      ) : (
+                        <BookmarkPlus className="w-3 h-3" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="px-1.5 py-1 flex items-center justify-between gap-1 text-[10px] font-mono tabular-nums border-t border-white/[0.06]">
+                    <span className="truncate">
+                      <span className="text-emerald-300">{item.matchScore}%</span>
+                      <span className="text-[#6d7583] mx-1">·</span>
+                      <span className="text-[#d5dbe6]">{item.expressionLabel}</span>
+                    </span>
+                    <span
+                      className={`shrink-0 ${
+                        item.motionLevel === 'Vibration'
+                          ? 'text-amber-300'
+                          : item.motionLevel === 'Running'
+                            ? 'text-sky-300'
+                            : 'text-[#7e8796]'
+                      }`}
+                    >
+                      {item.motionLevel}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Slim Cinema Transport & Unlimited Timeline */}
       <div className="border-t border-white/[0.07] bg-[#0c0e12] px-4 py-2.5 shrink-0">

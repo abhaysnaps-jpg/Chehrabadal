@@ -65,6 +65,8 @@ interface FaceFilterState {
   filtersZ: OneEuroScalarFilter[];
   lastGoodLandmarks: NormalizedLandmark[] | null;
   lastCentroid: { x: number; y: number } | null;
+  velocity: { vx: number; vy: number };
+  lastTimestampSec: number | null;
   missedFramesCount: number;
   smoothedColor: ColorStats | null;
   recentHistory: NormalizedLandmark[][];
@@ -77,6 +79,8 @@ function createFaceFilterState(numLandmarks = 478): FaceFilterState {
     filtersZ: Array.from({ length: numLandmarks }, () => new OneEuroScalarFilter()),
     lastGoodLandmarks: null,
     lastCentroid: null,
+    velocity: { vx: 0, vy: 0 },
+    lastTimestampSec: null,
     missedFramesCount: 0,
     smoothedColor: null,
     recentHistory: [],
@@ -97,15 +101,25 @@ function computeFaceCentroid(lms: NormalizedLandmark[]): { x: number; y: number 
 }
 
 /**
- * Computes average inter-frame face landmark shift for outlier spike detection.
+ * Computes average inter-frame local shape jump (centered on face centroids)
+ * so fast running / camera pan translation is NOT flagged as an outlier spike.
  */
-function measureFaceJump(a: NormalizedLandmark[], b: NormalizedLandmark[]): number {
+function measureFaceShapeJump(
+  a: NormalizedLandmark[],
+  cA: { x: number; y: number },
+  b: NormalizedLandmark[],
+  cB: { x: number; y: number }
+): number {
   const len = Math.min(a.length, b.length);
   if (len === 0) return 0;
   let total = 0;
   let count = 0;
   for (let i = 0; i < len; i += 12) {
-    total += Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y);
+    const ax = a[i].x - cA.x;
+    const ay = a[i].y - cA.y;
+    const bx = b[i].x - cB.x;
+    const by = b[i].y - cB.y;
+    total += Math.hypot(ax - bx, ay - by);
     count++;
   }
   return count > 0 ? total / count : 0;
@@ -113,11 +127,11 @@ function measureFaceJump(a: NormalizedLandmark[], b: NormalizedLandmark[]): numb
 
 /**
  * Temporal Post-Processor implementing:
- * 1. Centroid-matched slot stability across frames so multi-face identities do not flip
- * 2. Adaptive One-Euro filtering across all 468+ facial landmarks
+ * 1. Velocity-predicted centroid matching across frames so fast running faces stay locked
+ * 2. Rigid translation boost + adaptive One-Euro filtering across all 468+ facial landmarks
  * 3. Bidirectional / multi-frame sliding window averaging (for batch & preview smoothing)
- * 4. Single-frame outlier spike rejection
- * 5. Drop-frame anti-flicker hold when detection momentarily drops on motion blur
+ * 4. Translation-invariant outlier spike rejection
+ * 5. Velocity-coasted drop-frame hold on motion-blur frame drops
  * 6. Temporal exposure & RGB color stabilization
  */
 export class TemporalPostProcessor {
@@ -136,6 +150,7 @@ export class TemporalPostProcessor {
     faces: NormalizedLandmark[][];
     colorStats: ColorStats[];
     stabilizedCount: number;
+    isCoasting: boolean;
   } {
     const { detectedFaces, rawColorStats, timestampSec, settings } = params;
 
@@ -144,32 +159,46 @@ export class TemporalPostProcessor {
         faces: detectedFaces,
         colorStats: rawColorStats,
         stabilizedCount: detectedFaces.length,
+        isCoasting: false,
       };
     }
 
     // Map slider values (0..100) to physical One-Euro Filter parameters
-    // Higher jitterSuppression -> lower minCutoffHz (0.35 Hz..6.0 Hz)
-    const minCutoffHz = 6.2 - (settings.jitterSuppression / 100) * 5.85;
-    // Higher motionResponsiveness -> higher beta (0.2..28.0)
-    const beta = 0.2 + (settings.motionResponsiveness / 100) * 28.0;
+    // Higher jitterSuppression -> lower minCutoffHz (0.45 Hz..6.2 Hz)
+    const baseMinCutoffHz = 6.2 - (settings.jitterSuppression / 100) * 5.75;
+    // Higher motionResponsiveness -> higher beta (0.4..34.0) for crisp response to vibrations & running
+    const beta = 0.4 + (settings.motionResponsiveness / 100) * 33.6;
 
     // Color stabilization alpha (higher stabilization -> slower color adaptation)
-    const colorAlpha = Math.max(0.06, 1.0 - (settings.colorStabilization / 100) * 0.9);
+    const colorAlpha = Math.max(0.08, 1.0 - (settings.colorStabilization / 100) * 0.88);
 
-    // Pair incoming detections to existing filter states by closest centroid
+    // Pair incoming detections to existing filter states using velocity-predicted centroids
     const incomingCentroids = detectedFaces.map((f) => computeFaceCentroid(f));
     const slotToIncoming = new Map<number, number>();
     const usedIncoming = new Set<number>();
 
     const pairs: Array<{ slot: number; detIdx: number; dist: number }> = [];
     for (let slot = 0; slot < this.faceStates.length; slot++) {
-      const prevCenter = this.faceStates[slot].lastCentroid;
+      const state = this.faceStates[slot];
+      const prevCenter = state.lastCentroid;
       if (!prevCenter) continue;
+
+      const dtPred =
+        state.lastTimestampSec !== null &&
+        timestampSec >= state.lastTimestampSec &&
+        timestampSec - state.lastTimestampSec < 0.35
+          ? timestampSec - state.lastTimestampSec
+          : 0;
+      const predX = prevCenter.x + state.velocity.vx * dtPred;
+      const predY = prevCenter.y + state.velocity.vy * dtPred;
+      const speed = Math.hypot(state.velocity.vx, state.velocity.vy);
+      const matchRadius = Math.min(0.38, 0.24 + speed * 0.14);
+
       for (let d = 0; d < detectedFaces.length; d++) {
         if (!detectedFaces[d] || detectedFaces[d].length < 468) continue;
         const c = incomingCentroids[d];
-        const dist = Math.hypot(c.x - prevCenter.x, c.y - prevCenter.y);
-        if (dist < 0.22) {
+        const dist = Math.hypot(c.x - predX, c.y - predY);
+        if (dist < matchRadius) {
           pairs.push({ slot, detIdx: d, dist });
         }
       }
@@ -201,6 +230,7 @@ export class TemporalPostProcessor {
 
     const outFaces: NormalizedLandmark[][] = [];
     const outStats: ColorStats[] = [];
+    let anyCoasting = false;
 
     for (let slot = 0; slot < this.faceStates.length; slot++) {
       const state = this.faceStates[slot];
@@ -208,37 +238,105 @@ export class TemporalPostProcessor {
       const incoming = detIdx !== undefined ? detectedFaces[detIdx] : undefined;
 
       if (!incoming || incoming.length < 468) {
-        // Drop-frame hold: retain last valid pose briefly to prevent 1-frame flicker
-        if (state.lastGoodLandmarks && state.missedFramesCount < settings.dropFrameHold) {
+        // Velocity-coasted drop-frame hold: keep swapped face locked on moving runner during brief blur drops
+        const maxHold = Math.max(settings.dropFrameHold, 4);
+        if (state.lastGoodLandmarks && state.missedFramesCount < maxHold) {
           state.missedFramesCount++;
-          outFaces.push(state.lastGoodLandmarks);
+          anyCoasting = true;
+          const dt =
+            state.lastTimestampSec !== null &&
+            timestampSec > state.lastTimestampSec &&
+            timestampSec - state.lastTimestampSec < 0.25
+              ? timestampSec - state.lastTimestampSec
+              : 1 / 30;
+          const decay = Math.pow(0.78, state.missedFramesCount);
+          const dx = state.velocity.vx * dt * decay;
+          const dy = state.velocity.vy * dt * decay;
+          const coasted =
+            Math.abs(dx) > 1e-5 || Math.abs(dy) > 1e-5
+              ? state.lastGoodLandmarks.map((lm) => ({
+                  x: lm.x + dx,
+                  y: lm.y + dy,
+                  z: lm.z,
+                }))
+              : state.lastGoodLandmarks;
+
+          state.lastGoodLandmarks = coasted;
+          if (state.lastCentroid) {
+            state.lastCentroid = {
+              x: state.lastCentroid.x + dx,
+              y: state.lastCentroid.y + dy,
+            };
+          }
+          state.lastTimestampSec = timestampSec;
+          outFaces.push(coasted);
           if (state.smoothedColor) outStats.push(state.smoothedColor);
         } else {
           state.lastGoodLandmarks = null;
           state.lastCentroid = null;
+          state.velocity = { vx: 0, vy: 0 };
+          state.lastTimestampSec = null;
           state.recentHistory = [];
         }
         continue;
       }
 
-      state.missedFramesCount = 0;
-      state.lastCentroid = incomingCentroids[detIdx!];
+      const nextCentroid = incomingCentroids[detIdx!];
+      const prevCentroid = state.lastCentroid;
+      const dt =
+        state.lastTimestampSec !== null &&
+        timestampSec > state.lastTimestampSec &&
+        timestampSec - state.lastTimestampSec < 0.4
+          ? Math.max(1 / 240, timestampSec - state.lastTimestampSec)
+          : 0;
 
-      // Outlier spike rejection: blend sudden impossible single-frame jumps (> 11% frame jump)
+      if (prevCentroid && dt > 0) {
+        const instVx = (nextCentroid.x - prevCentroid.x) / dt;
+        const instVy = (nextCentroid.y - prevCentroid.y) / dt;
+        state.velocity = {
+          vx: state.velocity.vx * 0.45 + instVx * 0.55,
+          vy: state.velocity.vy * 0.45 + instVy * 0.55,
+        };
+      } else {
+        state.velocity = { vx: 0, vy: 0 };
+      }
+
+      const globalShift = prevCentroid
+        ? Math.hypot(nextCentroid.x - prevCentroid.x, nextCentroid.y - prevCentroid.y)
+        : 0;
+      const minCutoffHz =
+        globalShift > 0.012
+          ? Math.min(18, baseMinCutoffHz + globalShift * 320)
+          : baseMinCutoffHz;
+
+      // Outlier spike rejection on local facial deformation (preserves legitimate fast running motion)
       let candidate = incoming;
-      if (settings.outlierRejection && state.lastGoodLandmarks) {
-        const jump = measureFaceJump(state.lastGoodLandmarks, incoming);
-        if (jump > 0.11 && jump < 0.35) {
+      if (settings.outlierRejection && state.lastGoodLandmarks && prevCentroid) {
+        const shapeJump = measureFaceShapeJump(
+          state.lastGoodLandmarks,
+          prevCentroid,
+          incoming,
+          nextCentroid
+        );
+        if (shapeJump > 0.09 && shapeJump < 0.35) {
           candidate = incoming.map((lm, idx) => {
             const prev = state.lastGoodLandmarks![idx];
+            const prevLocalX = prev.x - prevCentroid.x;
+            const prevLocalY = prev.y - prevCentroid.y;
+            const currLocalX = lm.x - nextCentroid.x;
+            const currLocalY = lm.y - nextCentroid.y;
             return {
-              x: prev.x * 0.65 + lm.x * 0.35,
-              y: prev.y * 0.65 + lm.y * 0.35,
+              x: nextCentroid.x + prevLocalX * 0.65 + currLocalX * 0.35,
+              y: nextCentroid.y + prevLocalY * 0.65 + currLocalY * 0.35,
               z: prev.z * 0.65 + lm.z * 0.35,
             };
           });
         }
       }
+
+      state.missedFramesCount = 0;
+      state.lastCentroid = nextCentroid;
+      state.lastTimestampSec = timestampSec;
 
       let filteredFace: NormalizedLandmark[];
 
@@ -254,7 +352,6 @@ export class TemporalPostProcessor {
         const weights: number[] = [];
         let weightSum = 0;
         for (let w = 0; w < winLen; w++) {
-          // Emphasize newer frames lightly while smoothing past jitter
           const weight = (w + 1) / winLen;
           weights.push(weight);
           weightSum += weight;
@@ -277,7 +374,7 @@ export class TemporalPostProcessor {
           };
         });
       } else {
-        // One-Euro Adaptive Filter
+        // Motion-adaptive One-Euro Filter: raises cutoff cleanly during fast camera shake/running
         filteredFace = candidate.map((lm, i) => {
           const fx = state.filtersX[i];
           const fy = state.filtersY[i];
@@ -321,6 +418,7 @@ export class TemporalPostProcessor {
       faces: outFaces,
       colorStats: outStats,
       stabilizedCount: outFaces.length,
+      isCoasting: anyCoasting,
     };
   }
 }
@@ -361,9 +459,14 @@ export function smoothBatchBidirectional(
         const neighborFace = batchFaces[neighborIdx][slot];
         if (!neighborFace || neighborFace.length < 468) continue;
 
-        // Skip outlier frames if jump is excessive
+        // Skip outlier frames if local facial shape jump is excessive
         if (settings.outlierRejection && offset !== 0) {
-          const jump = measureFaceJump(faceLandmarks, neighborFace);
+          const jump = measureFaceShapeJump(
+            faceLandmarks,
+            computeFaceCentroid(faceLandmarks),
+            neighborFace,
+            computeFaceCentroid(neighborFace)
+          );
           if (jump > 0.14) continue;
         }
 

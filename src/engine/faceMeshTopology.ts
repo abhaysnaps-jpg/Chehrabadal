@@ -35,6 +35,12 @@ export interface FaceExpressionState {
   blinkFactor: number;
   /** Estimated horizontal head yaw (-1 turned left .. 0 frontal .. +1 turned right) */
   headYaw: number;
+  /** Estimated vertical head pitch (-1 looking up .. 0 level .. +1 looking down) */
+  headPitch: number;
+  /** Normalized smile intensity (0 neutral .. 1 broad smile) */
+  smileFactor: number;
+  /** Normalized brow elevation (0 relaxed .. 1 raised/surprised) */
+  browRaiseFactor: number;
 }
 
 function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
@@ -236,6 +242,9 @@ export function computeFaceExpressionState(
       rightEyeOpenness: 1,
       blinkFactor: 0,
       headYaw: 0,
+      headPitch: 0,
+      smileFactor: 0,
+      browRaiseFactor: 0,
     };
   }
 
@@ -268,11 +277,47 @@ export function computeFaceExpressionState(
   const halfSpan = Math.max(0.01, Math.abs(rightCheekX - leftCheekX) * 0.5);
   const headYaw = Math.max(-1, Math.min(1, (landmarks[1].x - midCheekX) / halfSpan));
 
+  // Vertical head pitch from nose tip relative to eye midpoint and face height
+  const faceHeight = Math.max(
+    1e-4,
+    Math.hypot(
+      landmarks[CHIN_BOTTOM_IDX].x - landmarks[FOREHEAD_TOP_IDX].x,
+      landmarks[CHIN_BOTTOM_IDX].y - landmarks[FOREHEAD_TOP_IDX].y
+    )
+  );
+  const eyeMidY = (landmarks[33].y + landmarks[263].y) * 0.5;
+  const noseOffsetRatio = (landmarks[1].y - eyeMidY) / faceHeight;
+  const headPitch = Math.max(-1, Math.min(1, (noseOffsetRatio - 0.22) * 3.5));
+
+  // Smile intensity from mouth corner width vs cheek span + corner lift relative to lip center
+  const cheekWidth = Math.max(
+    1e-4,
+    Math.hypot(landmarks[454].x - landmarks[234].x, landmarks[454].y - landmarks[234].y)
+  );
+  const mouthWidth = Math.hypot(
+    landmarks[291].x - landmarks[61].x,
+    landmarks[291].y - landmarks[61].y
+  );
+  const cornerMidY = (landmarks[61].y + landmarks[291].y) * 0.5;
+  const lipLift = (landmarks[UPPER_INNER_LIP_IDX].y - cornerMidY) / faceHeight;
+  const widthSmile = Math.max(0, (mouthWidth / cheekWidth - 0.37) / 0.16);
+  const liftSmile = Math.max(0, (lipLift + 0.01) / 0.045);
+  const smileFactor = Math.min(1, Math.max(0, widthSmile * 0.65 + liftSmile * 0.35));
+
+  // Brow elevation (surprise / emphasis) from brow-to-eyelid vertical gap
+  const leftBrowGap = Math.max(0, landmarks[159].y - landmarks[105].y);
+  const rightBrowGap = Math.max(0, landmarks[386].y - landmarks[334].y);
+  const avgBrowRatio = ((leftBrowGap + rightBrowGap) * 0.5) / faceHeight;
+  const browRaiseFactor = Math.min(1, Math.max(0, (avgBrowRatio - 0.075) / 0.065));
+
   return {
     mouthOpenRatio,
     leftEyeOpenness,
     rightEyeOpenness,
     blinkFactor,
     headYaw,
+    headPitch,
+    smileFactor,
+    browRaiseFactor,
   };
 }

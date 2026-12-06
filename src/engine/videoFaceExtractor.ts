@@ -363,7 +363,7 @@ export function matchFacesToExtractedSlots(
 
     const { descriptor } = buildFaceDescriptor(face, stats);
     for (const ex of extractedFaces) {
-      const dist = descriptorDistance(descriptor, ex.descriptor, 0.8);
+      const dist = descriptorDistance(descriptor, ex.descriptor, 0.35);
       pairs.push({ fIdx, slotIndex: ex.slotIndex, dist });
     }
   }

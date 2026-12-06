@@ -29,9 +29,9 @@ class FaceLandmarkerService {
       },
       runningMode,
       numFaces: 4,
-      minFaceDetectionConfidence: 0.4,
-      minFacePresenceConfidence: 0.4,
-      minTrackingConfidence: 0.4,
+      minFaceDetectionConfidence: 0.36,
+      minFacePresenceConfidence: 0.34,
+      minTrackingConfidence: 0.3,
       outputFaceBlendshapes: false,
       outputFacialTransformationMatrixes: false,
     });
@@ -102,7 +102,9 @@ class FaceLandmarkerService {
     return this.fallbackInProgress;
   }
 
-  private drawVideoToScratch(video: HTMLVideoElement): HTMLCanvasElement | null {
+  private hadTrackedFaceRecently = false;
+
+  private drawVideoToScratch(video: HTMLVideoElement, enhanceContrast = false): HTMLCanvasElement | null {
     if (!this.scratchCanvas) {
       this.scratchCanvas = document.createElement('canvas');
       this.scratchCtx = this.scratchCanvas.getContext('2d');
@@ -117,7 +119,10 @@ class FaceLandmarkerService {
       this.scratchCanvas.width = w;
       this.scratchCanvas.height = h;
     }
+    this.scratchCtx.save();
+    this.scratchCtx.filter = enhanceContrast ? 'contrast(1.16) brightness(1.04)' : 'none';
     this.scratchCtx.drawImage(video, 0, 0, w, h);
+    this.scratchCtx.restore();
     return this.scratchCanvas;
   }
 
@@ -224,7 +229,21 @@ class FaceLandmarkerService {
         faces = (result.faceLandmarks || []).map((face) =>
           face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
         );
+
+        // Motion-blur / vibration recovery: if video tracker dropped a recently tracked face,
+        // run a contrast-assisted image-mode pass to re-acquire immediately.
+        if (faces.length === 0 && this.hadTrackedFaceRecently) {
+          const scratch = this.drawVideoToScratch(video, true);
+          if (scratch) {
+            const recovered = this.imageLandmarker.detect(scratch);
+            faces = (recovered.faceLandmarks || []).map((face) =>
+              face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+            );
+          }
+        }
       }
+
+      this.hadTrackedFaceRecently = faces.length > 0;
 
       if (videoCacheKey && faces.length > 0) {
         modelCache.setCachedFrameLandmarks(videoCacheKey, video.currentTime, faces);
@@ -280,6 +299,7 @@ class FaceLandmarkerService {
 
   public resetVideoTimestamp(): void {
     this.lastVideoTimestampMs = -1;
+    this.hadTrackedFaceRecently = false;
   }
 }
 
