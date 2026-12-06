@@ -14,7 +14,7 @@ const DEFAULT_STATS: ColorStats = {
 export class SkinColorSampler {
   private scratchCanvas: HTMLCanvasElement;
   private scratchCtx: CanvasRenderingContext2D;
-  private readonly sampleSize = 128;
+  private readonly sampleSize = 256;
 
   constructor() {
     this.scratchCanvas = document.createElement('canvas');
@@ -50,17 +50,17 @@ export class SkinColorSampler {
         const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
         // Ignore completely black border pixels or blown-out white specular highlights
-        if (luma > 0.04 && luma < 0.96) {
+        if (luma > 0.05 && luma < 0.95) {
           samples.push({ r, g, b, luma });
         }
       }
 
       if (samples.length < 6) return DEFAULT_STATS;
 
-      // Sort by luminance and trim top/bottom 15% outliers (hair, beard edge, deep shadow, glare)
+      // Sort by luminance and trim top/bottom 22% outliers (hair, tattoos, beard edge, deep shadow, glare)
       samples.sort((a, b) => a.luma - b.luma);
-      const trim = Math.floor(samples.length * 0.15);
-      const core = samples.slice(trim, Math.max(trim + 4, samples.length - trim));
+      const trim = Math.floor(samples.length * 0.22);
+      const core = samples.slice(trim, Math.max(trim + 6, samples.length - trim));
 
       const n = core.length;
       let sumR = 0;

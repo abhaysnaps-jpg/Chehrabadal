@@ -153,7 +153,12 @@ export class MotionExpressionEngine {
 
     // Estimate linear speed (running/panning) and high-frequency acceleration reversals (camera vibration)
     let dt = 0;
+    const isDuplicateTimestamp =
+      this.prevTimestampSec !== null && Math.abs(timestampSec - this.prevTimestampSec) < 1e-5;
+    const wrappedBackward = this.prevTimestampSec !== null && timestampSec < this.prevTimestampSec - 0.05;
     if (
+      !isDuplicateTimestamp &&
+      !wrappedBackward &&
       this.prevTimestampSec !== null &&
       timestampSec > this.prevTimestampSec &&
       timestampSec - this.prevTimestampSec < 0.35
@@ -177,7 +182,9 @@ export class MotionExpressionEngine {
       this.smoothedSpeed = this.smoothedSpeed * 0.72 + speed * 0.28;
       this.smoothedVibration = this.smoothedVibration * 0.75 + rawVib * 0.25;
       this.prevVelocity = { vx, vy };
-    } else {
+    } else if (wrappedBackward) {
+      this.prevVelocity = { vx: 0, vy: 0 };
+    } else if (!isDuplicateTimestamp) {
       this.smoothedSpeed *= 0.85;
       this.smoothedVibration *= 0.85;
       this.prevVelocity = { vx: 0, vy: 0 };

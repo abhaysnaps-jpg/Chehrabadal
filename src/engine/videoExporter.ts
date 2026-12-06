@@ -11,6 +11,7 @@ import type {
 import { SkinColorSampler, type ColorStats } from './colorMatcher';
 import { faceLandmarkerService } from './faceLandmarkerService';
 import { modelCache } from './modelCache';
+import { MotionExpressionEngine } from './motionExpressionEngine';
 import {
   smoothBatchBidirectional,
   TemporalPostProcessor,
@@ -236,6 +237,7 @@ export function startUnlimitedVideoExport(params: {
       }
 
       const postProcessor = new TemporalPostProcessor();
+      const motionEngine = new MotionExpressionEngine();
       const isManualFrameStep = config.speedMode === 'frame-accurate';
       const canvasStream = canvas.captureStream(isManualFrameStep ? 0 : config.fps);
       const videoTrack = canvasStream.getVideoTracks()[0] as MediaStreamTrack & {
@@ -418,11 +420,23 @@ export function startUnlimitedVideoExport(params: {
               fallbackSourceId
             );
 
+            const primaryBinding = bindings.find((b): b is FaceSlotBinding => b !== null) ?? null;
+            const motionEval = motionEngine.evaluateFrame({
+              faces: stabilized.faces,
+              srcColorStats: primaryBinding?.srcColorStats ?? null,
+              dstColorStats: stabilized.colorStats[0] ?? null,
+              baseSettings: settings,
+              timestampSec: frame.time,
+              isCoasting: stabilized.isCoasting,
+              autoCaptureActive: false,
+              isPlaybackRunning: true,
+            });
+
             renderer.renderFrame({
               video: frame.bitmap,
               targetFaces: stabilized.faces,
               faceBindings: bindings,
-              settings,
+              settings: motionEval.adaptedSettings,
               dstColorStatsList: stabilized.colorStats,
               viewMode: 'swapped',
               splitRatio: -1,
@@ -432,6 +446,7 @@ export function startUnlimitedVideoExport(params: {
 
             if (typeof videoTrack.requestFrame === 'function') {
               videoTrack.requestFrame();
+              await new Promise((r) => setTimeout(r, Math.max(12, Math.round(1000 / config.fps))));
             }
 
             framesRendered++;
@@ -532,11 +547,23 @@ export function startUnlimitedVideoExport(params: {
               fallbackSourceId
             );
 
+            const primaryBinding = bindings.find((b): b is FaceSlotBinding => b !== null) ?? null;
+            const motionEval = motionEngine.evaluateFrame({
+              faces: stabilized.faces,
+              srcColorStats: primaryBinding?.srcColorStats ?? null,
+              dstColorStats: stabilized.colorStats[0] ?? null,
+              baseSettings: settings,
+              timestampSec: currTime,
+              isCoasting: stabilized.isCoasting,
+              autoCaptureActive: false,
+              isPlaybackRunning: true,
+            });
+
             renderer.renderFrame({
               video: exportVideo,
               targetFaces: stabilized.faces,
               faceBindings: bindings,
-              settings,
+              settings: motionEval.adaptedSettings,
               dstColorStatsList: stabilized.colorStats,
               viewMode: 'swapped',
               splitRatio: -1,

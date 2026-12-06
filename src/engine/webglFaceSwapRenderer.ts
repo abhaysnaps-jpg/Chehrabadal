@@ -99,12 +99,14 @@ void main() {
   float userMask = texture(u_maskTex, v_uv).r;
   vec3 dstRgb = texture(u_targetTex, screenUv).rgb;
 
-  // 9-tap circular + cardinal low-frequency illumination separation on target face
+  // Wide 13-tap dual-ring illumination field on target face so tattoos, brows & wrinkles average cleanly out
   vec2 d1 = u_faceBlurUv;
   vec2 d2 = vec2(-u_faceBlurUv.x, u_faceBlurUv.y);
-  vec2 d3 = vec2(u_faceBlurUv.x * 1.15, 0.0);
-  vec2 d4 = vec2(0.0, u_faceBlurUv.y * 1.15);
-  vec3 dstSmoothRgb = (
+  vec2 d3 = vec2(u_faceBlurUv.x * 1.35, 0.0);
+  vec2 d4 = vec2(0.0, u_faceBlurUv.y * 1.35);
+  vec2 d5 = u_faceBlurUv * 0.52;
+  vec2 d6 = vec2(-u_faceBlurUv.x, u_faceBlurUv.y) * 0.52;
+  vec3 dstWideRgb = (
     dstRgb +
     texture(u_targetTex, clamp(screenUv + d1, 0.001, 0.999)).rgb +
     texture(u_targetTex, clamp(screenUv - d1, 0.001, 0.999)).rgb +
@@ -113,52 +115,61 @@ void main() {
     texture(u_targetTex, clamp(screenUv + d3, 0.001, 0.999)).rgb +
     texture(u_targetTex, clamp(screenUv - d3, 0.001, 0.999)).rgb +
     texture(u_targetTex, clamp(screenUv + d4, 0.001, 0.999)).rgb +
-    texture(u_targetTex, clamp(screenUv - d4, 0.001, 0.999)).rgb
-  ) / 9.0;
+    texture(u_targetTex, clamp(screenUv - d4, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv + d5, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d5, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv + d6, 0.001, 0.999)).rgb +
+    texture(u_targetTex, clamp(screenUv - d6, 0.001, 0.999)).rgb
+  ) / 13.0;
 
   vec2 sd1 = u_srcBlurUv;
   vec2 sd2 = vec2(-u_srcBlurUv.x, u_srcBlurUv.y);
-  vec3 srcSmoothRgb = (
+  vec2 sd3 = vec2(u_srcBlurUv.x * 1.35, 0.0);
+  vec2 sd4 = vec2(0.0, u_srcBlurUv.y * 1.35);
+  vec3 srcWideRgb = (
     texColor.rgb +
     texture(u_sourceTex, clamp(v_uv + sd1, 0.001, 0.999)).rgb +
     texture(u_sourceTex, clamp(v_uv - sd1, 0.001, 0.999)).rgb +
     texture(u_sourceTex, clamp(v_uv + sd2, 0.001, 0.999)).rgb +
-    texture(u_sourceTex, clamp(v_uv - sd2, 0.001, 0.999)).rgb
-  ) * 0.2;
+    texture(u_sourceTex, clamp(v_uv - sd2, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv + sd3, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv - sd3, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv + sd4, 0.001, 0.999)).rgb +
+    texture(u_sourceTex, clamp(v_uv - sd4, 0.001, 0.999)).rgb
+  ) / 9.0;
 
   vec3 colYcc = rgbToYCbCr(texColor.rgb);
-  vec3 srcSmoothYcc = rgbToYCbCr(srcSmoothRgb);
+  vec3 srcWideYcc = rgbToYCbCr(srcWideRgb);
   vec3 dstYcc = rgbToYCbCr(dstRgb);
-  vec3 dstSmoothYcc = rgbToYCbCr(dstSmoothRgb);
+  vec3 dstWideYcc = rgbToYCbCr(dstWideRgb);
 
   vec3 srcMeanYcc = rgbToYCbCr(u_srcMean);
   vec3 dstMeanYcc = rgbToYCbCr(u_dstMean);
 
-  float srcLumaStd = max(0.05, 0.299 * u_srcStd.r + 0.587 * u_srcStd.g + 0.114 * u_srcStd.b);
-  float dstLumaStd = max(0.05, 0.299 * u_dstStd.r + 0.587 * u_dstStd.g + 0.114 * u_dstStd.b);
-  float lumaGain = clamp(dstLumaStd / srcLumaStd, 0.74, 1.32);
+  float srcLumaStd = max(0.06, 0.299 * u_srcStd.r + 0.587 * u_srcStd.g + 0.114 * u_srcStd.b);
+  float dstLumaStd = max(0.06, 0.299 * u_dstStd.r + 0.587 * u_dstStd.g + 0.114 * u_dstStd.b);
+  float lumaGain = clamp(dstLumaStd / srcLumaStd, 0.72, 1.36);
 
-  // Global skin color matching
+  // Identity-preserving skin luminance transfer with eye sclera & highlight protection
+  float eyeProtect = 1.0 - 0.55 * v_regionWeights.y;
   float globalMatchedY = (colYcc.x - srcMeanYcc.x) * lumaGain + dstMeanYcc.x;
-  float globalMatchedCb = colYcc.y + (dstMeanYcc.y - srcMeanYcc.y);
-  float globalMatchedCr = colYcc.z + (dstMeanYcc.z - srcMeanYcc.z);
+  float cbDelta = clamp(dstMeanYcc.y - srcMeanYcc.y, -0.14, 0.14) * mix(1.0, 0.55, v_regionWeights.y);
+  float crDelta = clamp(dstMeanYcc.z - srcMeanYcc.z, -0.14, 0.14) * mix(1.0, 0.55, v_regionWeights.y);
+  float globalMatchedCb = colYcc.y + cbDelta;
+  float globalMatchedCr = colYcc.z + crDelta;
 
-  // Local 3D directional relighting + weighted source vs. target expression detail
-  float srcDetailY = colYcc.x - srcSmoothYcc.x;
-  float dstDetailY = dstYcc.x - dstSmoothYcc.x;
-  float creaseShield = 1.0 - 0.55 * v_regionWeights.y;
-  float targetExprWeight = 1.0 - u_expressionIntensity * 0.85;
-  float srcDetailWeight = mix(0.75, 1.2, u_expressionIntensity);
-  float relitY =
-    dstSmoothYcc.x +
-    srcDetailY * lumaGain * srcDetailWeight +
-    dstDetailY * u_expressionTransfer * 0.66 * targetExprWeight * creaseShield;
+  // Smooth directional spotlight/shadow transfer (prevents copying target tattoos/eyebrows/stubble)
+  float dstLightField = clamp(dstWideYcc.x - dstMeanYcc.x, -0.22, 0.22);
+  float srcLightField = clamp(srcWideYcc.x - srcMeanYcc.x, -0.20, 0.20);
+  float lightDelta = (dstLightField - srcLightField * 0.55) * eyeProtect;
+  float subtleCrease = clamp(dstYcc.x - dstWideYcc.x, -0.08, 0.08) * u_expressionTransfer * 0.14 * (1.0 - v_regionWeights.y);
+  float relitY = globalMatchedY + lightDelta * 0.72 + subtleCrease;
 
   float finalY = mix(globalMatchedY, relitY, u_lightingMatch);
 
-  // Local directional warmth/tint wrapping (for colored/side lighting)
-  float localCb = dstSmoothYcc.y + (colYcc.y - srcSmoothYcc.y);
-  float localCr = dstSmoothYcc.z + (colYcc.z - srcSmoothYcc.z);
+  // Gentle ambient color temperature wrap from target wide illumination field
+  float localCb = globalMatchedCb + clamp(dstWideYcc.y - dstMeanYcc.y, -0.07, 0.07) * 0.65 * eyeProtect;
+  float localCr = globalMatchedCr + clamp(dstWideYcc.z - dstMeanYcc.z, -0.07, 0.07) * 0.65 * eyeProtect;
   float matchedCb = mix(globalMatchedCb, localCb, u_lightingMatch * 0.65);
   float matchedCr = mix(globalMatchedCr, localCr, u_lightingMatch * 0.65);
 
@@ -180,13 +191,13 @@ void main() {
   float edgeBlend = smoothstep(0.0, featherWidth, v_edgeAlpha);
 
   // Converge perimeter lighting cleanly to target pixel to eliminate sticker seams
-  float borderConvergence = (1.0 - edgeBlend) * 0.65;
+  float borderConvergence = (1.0 - edgeBlend) * 0.68;
   col = mix(col, dstRgb, borderConvergence);
 
   float baseAlpha = edgeBlend * u_opacity;
   float mouthAlpha = 1.0 - v_regionWeights.x * u_mouthOpenCut;
   float eyeAlpha = 1.0 - v_regionWeights.y * u_eyeBlinkBlend;
-  float finalAlpha = baseAlpha * userMask * clamp(mouthAlpha, 0.0, 1.0) * clamp(eyeAlpha, 0.15, 1.0);
+  float finalAlpha = baseAlpha * userMask * clamp(mouthAlpha, 0.0, 1.0) * clamp(eyeAlpha, 0.2, 1.0);
 
   if (u_showMaskTint > 0.5 && userMask < 0.95 && v_edgeAlpha > 0.05) {
     float maskOverlayAlpha = (1.0 - userMask) * 0.48;
@@ -534,24 +545,24 @@ export class WebGLFaceSwapRenderer {
       const shiftX = (settings.offsetX / 100) * faceW;
       const shiftY = (settings.offsetY / 100) * faceH;
 
-      // Scale illumination separation kernel proportionally to the target & source face size
+      // Wide illumination field radii so high-frequency target features do not bleed into lighting map
       gl.uniform2f(
         gl.getUniformLocation(this.faceProgram, 'u_faceBlurUv'),
-        Math.max(0.008, faceW * 0.085),
-        Math.max(0.008, faceH * 0.075)
+        Math.max(0.02, faceW * 0.24),
+        Math.max(0.02, faceH * 0.22)
       );
       gl.uniform2f(
         gl.getUniformLocation(this.faceProgram, 'u_srcBlurUv'),
-        0.032,
-        0.032
+        0.085,
+        0.085
       );
 
       const expr = computeFaceExpressionState(dstLandmarks);
-      const mouthOpenBase = settings.preserveInnerMouth
-        ? Math.min(1, Math.max(0, (expr.mouthOpenRatio - 0.014) / 0.032))
+      const mouthCutFactor = settings.preserveInnerMouth
+        ? Math.min(1, Math.max(0, (expr.mouthOpenRatio - 0.012) / 0.022))
         : 0;
-      const mouthCutFactor = mouthOpenBase * (1.0 - exprIntensity * 0.65);
-      const eyeBlinkBlend = exprAmount * (1.0 - exprIntensity * 0.8) * (0.14 + 0.64 * expr.blinkFactor);
+      const blinkRamp = expr.blinkFactor > 0.48 ? (expr.blinkFactor - 0.48) / 0.52 : 0;
+      const eyeBlinkBlend = exprAmount * Math.pow(Math.min(1, blinkRamp), 1.1) * 0.68;
 
       gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_mouthOpenCut'), mouthCutFactor);
       gl.uniform1f(gl.getUniformLocation(this.faceProgram, 'u_eyeBlinkBlend'), eyeBlinkBlend);
@@ -582,16 +593,17 @@ export class WebGLFaceSwapRenderer {
       const dEyeSpan = Math.max(1e-4, Math.hypot(dVecX, dVecY));
       const simScale = dEyeSpan / sEyeSpan;
       const deltaAngle = Math.atan2(dVecY, dVecX) - Math.atan2(sVecY, sVecX);
-      
-      // Extreme head rotation perspective transformation correction for high-motion tracking
+
+      const cosA = Math.cos(deltaAngle) * simScale;
+      const sinA = Math.sin(deltaAngle) * simScale;
       const absYaw = Math.abs(expr.headYaw);
-      const isExtremeRotation = absYaw > 0.35;
-      const perspectiveCorrection = isExtremeRotation ? 1.0 - Math.min(0.40, (absYaw - 0.35) * 0.85) : 1.0;
-      
-      const cosA = Math.cos(deltaAngle) * simScale * perspectiveCorrection;
-      const sinA = Math.sin(deltaAngle) * simScale * perspectiveCorrection;
-      const yawDamp = 1 - Math.min(0.65, absYaw * 0.85);
-      const geomStrength = exprIntensity * 0.72 * yawDamp;
+      const absPitch = Math.abs(expr.headPitch);
+      // Dampen rigid structural pull during 3D turns, tilts, laughs, or blinks so target expressions stay 100% intact
+      const poseDamp = Math.max(
+        0,
+        1 - Math.min(1, absYaw * 1.85 + absPitch * 1.45 + expr.mouthOpenRatio * 12 + expr.blinkFactor * 0.65)
+      );
+      const geomStrength = exprIntensity * 0.18 * poseDamp;
 
       let ptr = 0;
       const tris = topology.triangles;
@@ -611,13 +623,14 @@ export class WebGLFaceSwapRenderer {
           let targetX = dstLm.x;
           let targetY = dstLm.y;
           const eWeight = eyeWeights?.[vIdx] ?? 0;
+          const mVertexWeight = mouthWeights?.[vIdx] ?? 0;
 
-          if (geomStrength > 0.005 && alphas[vIdx] > 0) {
+          if (geomStrength > 0.005 && alphas[vIdx] > 0.72 && eWeight < 0.05 && mVertexWeight < 0.05) {
             const relSx = srcLm.x * srcAspect - sMidX;
             const relSy = srcLm.y - sMidY;
             const mappedX = (dMidX + relSx * cosA - relSy * sinA) / Math.max(0.01, dstAspect);
             const mappedY = dMidY + relSx * sinA + relSy * cosA;
-            const vertexExprWeight = geomStrength * alphas[vIdx] * (1.0 - 0.35 * eWeight);
+            const vertexExprWeight = geomStrength * alphas[vIdx];
             targetX = dstLm.x + (mappedX - dstLm.x) * vertexExprWeight;
             targetY = dstLm.y + (mappedY - dstLm.y) * vertexExprWeight;
           }

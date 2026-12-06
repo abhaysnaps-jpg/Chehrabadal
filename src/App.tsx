@@ -289,51 +289,62 @@ export default function App() {
     []
   );
 
-  const runServerAiCalibration = useCallback(async (modeOverride?: 'photo' | '3d' | 'video') => {
-    const registry = sourceRegistryRef.current;
-    const fallbackId = fallbackSourceIdRef.current;
-    const slotMap = faceSlotMapRef.current;
-    const preferredSlot = activeAssignSlotRef.current === 'all' ? 0 : activeAssignSlotRef.current;
+  const runServerAiCalibration = useCallback(
+    async (modeOverride?: 'photo' | '3d' | 'video', silent = false) => {
+      const registry = sourceRegistryRef.current;
+      const fallbackId = fallbackSourceIdRef.current;
+      const slotMap = faceSlotMapRef.current;
+      const preferredSlot = activeAssignSlotRef.current === 'all' ? 0 : activeAssignSlotRef.current;
 
-    const sourceIdentity =
-      resolveSourceForSlot(preferredSlot, slotMap, fallbackId, registry) ||
-      (fallbackId ? registry[fallbackId] : Object.values(registry)[0]) ||
-      null;
+      const sourceIdentity =
+        resolveSourceForSlot(preferredSlot, slotMap, fallbackId, registry) ||
+        (fallbackId ? registry[fallbackId] : Object.values(registry)[0]) ||
+        null;
 
-    const vInfo = videoInfoRef.current;
-    const targetMedia = vInfo?.isStillImage ? targetImageRef.current : videoRef.current;
-    if (!sourceIdentity || !targetMedia) return null;
+      const vInfo = videoInfoRef.current;
+      const targetMedia = vInfo?.isStillImage ? targetImageRef.current : videoRef.current;
+      if (!sourceIdentity || !targetMedia) return null;
 
-    if (targetMedia instanceof HTMLVideoElement && (targetMedia.videoWidth <= 0 || targetMedia.readyState < 2)) {
-      return null;
-    }
-    if (targetMedia instanceof HTMLImageElement && (targetMedia.naturalWidth <= 0 || targetMedia.naturalHeight <= 0)) {
-      return null;
-    }
+      if (
+        targetMedia instanceof HTMLVideoElement &&
+        (targetMedia.videoWidth <= 0 || targetMedia.readyState < 2)
+      ) {
+        return null;
+      }
+      if (
+        targetMedia instanceof HTMLImageElement &&
+        (targetMedia.naturalWidth <= 0 || targetMedia.naturalHeight <= 0)
+      ) {
+        return null;
+      }
 
-    try {
-      const result = await AiServerClient.calibrateFaceSwap({
-        sourceMedia: sourceIdentity.image,
-        targetMedia,
-        targetMode: modeOverride || (vInfo?.isStillImage ? 'photo' : 'video'),
-      });
+      try {
+        const result = await AiServerClient.calibrateFaceSwap({
+          sourceMedia: sourceIdentity.image,
+          targetMedia,
+          targetMode: modeOverride || (vInfo?.isStillImage ? 'photo' : 'video'),
+        });
 
-      const updated: SwapSettings = {
-        ...settingsRef.current,
-        ...result.settings,
-      };
-      settingsRef.current = updated;
-      setSettings(updated);
+        const updated: SwapSettings = {
+          ...settingsRef.current,
+          ...result.settings,
+        };
+        settingsRef.current = updated;
+        setSettings(updated);
 
-      const summary = `${result.diagnostics.calibrationSummary} (Compatibility ${result.diagnostics.identityCompatibilityScore}%)`;
-      lastAiSummaryRef.current = summary;
-      return { result, summary };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Server AI neural calibration failed';
-      setStatusError(msg);
-      return null;
-    }
-  }, []);
+        const summary = `${result.diagnostics.calibrationSummary} (Compatibility ${result.diagnostics.identityCompatibilityScore}%)`;
+        lastAiSummaryRef.current = summary;
+        return { result, summary };
+      } catch (err) {
+        if (!silent) {
+          const msg = err instanceof Error ? err.message : 'Server AI neural calibration failed';
+          setStatusError(msg);
+        }
+        return null;
+      }
+    },
+    []
+  );
 
   const handleRollbackVersion = useCallback((item: StoredRenderHistoryItem) => {
     const projectKey = item.projectKey || deriveProjectKey(item.title);
@@ -571,13 +582,12 @@ export default function App() {
         let isCoasting = false;
 
         if (!isStill && video) {
-          const isPausedStaticFrame =
+          const isSameDecodedFrame =
             !isLive &&
-            video.paused &&
-            Math.abs(vTime - latestTrackedRef.current.videoTime) < 1e-4 &&
+            Math.abs(vTime - latestTrackedRef.current.videoTime) < 1e-5 &&
             latestTrackedRef.current.faces.length > 0;
 
-          if (!isPausedStaticFrame) {
+          if (!isSameDecodedFrame) {
             const cacheKey =
               !isLive && currentSettings.architecture.enableFrameCache && vInfo.url
                 ? vInfo.url
@@ -898,7 +908,7 @@ export default function App() {
       if (!video) return;
 
       video.src = params.url;
-      video.loop = params.isSample;
+      video.loop = true;
       video.muted = isMuted;
       video.playbackRate = playbackRate;
 
@@ -1225,9 +1235,17 @@ export default function App() {
       setFallbackSourceId(null);
       setFaceSlotMap(selectedSlotMap);
 
-      const firstAssigned = Object.entries(selectedSlotMap).find(([, val]) => Boolean(val));
-      if (firstAssigned) {
-        setActiveAssignSlot(Number(firstAssigned[0]));
+      if (extractedFaces.length <= 1) {
+        const onlyId = Object.values(selectedSlotMap).find((val) => val !== undefined);
+        if (onlyId !== undefined) {
+          setFallbackSourceId(onlyId);
+        }
+        setActiveAssignSlot('all');
+      } else {
+        const firstAssigned = Object.entries(selectedSlotMap).find(([, val]) => Boolean(val));
+        if (firstAssigned) {
+          setActiveAssignSlot(Number(firstAssigned[0]));
+        }
       }
       setShowReplacementPicker(false);
 
@@ -1239,14 +1257,14 @@ export default function App() {
         } catch {}
       }
 
-      void runServerAiCalibration().then((res) => {
+      void runServerAiCalibration(undefined, true).then((res) => {
         if (res) {
           setAutopilotToast(`Gemini 4 Hydrogen tuned scene parameters: ${res.summary}`);
           setTimeout(() => setAutopilotToast(null), 5500);
         }
       });
     },
-    [customPortraits, loadSourceIdentity, runServerAiCalibration]
+    [customPortraits, extractedFaces.length, loadSourceIdentity, runServerAiCalibration]
   );
 
   const handleRecalibrate = useCallback(() => {

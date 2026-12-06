@@ -172,6 +172,18 @@ export class TemporalPostProcessor {
     // Color stabilization alpha (higher stabilization -> slower color adaptation)
     const colorAlpha = Math.max(0.08, 1.0 - (settings.colorStabilization / 100) * 0.88);
 
+    // Handle video loop / backward seek cleanly before pairing centroids
+    for (const st of this.faceStates) {
+      if (st.lastTimestampSec !== null && timestampSec < st.lastTimestampSec - 0.05) {
+        st.lastTimestampSec = null;
+        st.velocity = { vx: 0, vy: 0 };
+        st.recentHistory = [];
+        for (const fx of st.filtersX) fx.reset();
+        for (const fy of st.filtersY) fy.reset();
+        for (const fz of st.filtersZ) fz.reset();
+      }
+    }
+
     // Pair incoming detections to existing filter states using velocity-predicted centroids
     const incomingCentroids = detectedFaces.map((f) => computeFaceCentroid(f));
     const slotToIncoming = new Map<number, number>();

@@ -258,7 +258,7 @@ export function computeAutoPilotCalibration(params: {
   // Adaptive forehead hairline crop: preserve target hair/forehead when eyebrows sit lower
   const browMidY = (targetLandmarks[105].y + targetLandmarks[334].y) * 0.5;
   const foreheadRatio = (browMidY - tBounds.minY) / tBounds.height;
-  const foreheadCrop = Math.max(14, Math.min(24, Math.round(foreheadRatio * 78)));
+  const foreheadCrop = Math.max(18, Math.min(26, Math.round(foreheadRatio * 84)));
 
   return {
     scale: 100,

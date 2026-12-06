@@ -270,9 +270,9 @@ export async function extractFacesFromVideo(params: {
           const dist = descriptorDistance(
             frameCandidates[cIdx].descriptor,
             clusters[clIdx].descriptor,
-            0.65
+            0.28
           );
-          if (dist < 0.36) {
+          if (dist < 0.44) {
             candidatePairs.push({ cIdx, clIdx, dist });
           }
         }

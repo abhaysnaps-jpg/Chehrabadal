@@ -35,7 +35,6 @@ export const SKIN_SAMPLE_INDICES: number[] = [
   280, 330, 347, 348, 329, 355, 429,
   116, 123, 147, 187, 207, 205, 36,
   345, 352, 376, 411, 427, 425, 266,
-  107, 66, 105, 63, 336, 296, 334, 293,
 ];
 
 export const PRESET_FACES: FacePreset[] = [

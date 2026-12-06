@@ -29,9 +29,9 @@ class FaceLandmarkerService {
       },
       runningMode,
       numFaces: 4,
-      minFaceDetectionConfidence: 0.36,
-      minFacePresenceConfidence: 0.34,
-      minTrackingConfidence: 0.3,
+      minFaceDetectionConfidence: 0.28,
+      minFacePresenceConfidence: 0.26,
+      minTrackingConfidence: 0.24,
       outputFaceBlendshapes: false,
       outputFacialTransformationMatrixes: false,
     });
@@ -102,7 +102,7 @@ class FaceLandmarkerService {
     return this.fallbackInProgress;
   }
 
-  private hadTrackedFaceRecently = false;
+  private lastMediaTimeSec = -1;
 
   private drawVideoToScratch(video: HTMLVideoElement, enhanceContrast = false): HTMLCanvasElement | null {
     if (!this.scratchCanvas) {
@@ -215,14 +215,29 @@ class FaceLandmarkerService {
     }
 
     const intTs = Math.floor(timestampMs);
+    const currMediaSec = video.currentTime;
+    const isMediaJump =
+      this.lastMediaTimeSec >= 0 &&
+      (currMediaSec < this.lastMediaTimeSec - 0.05 ||
+        currMediaSec - this.lastMediaTimeSec > 0.35);
+    this.lastMediaTimeSec = currMediaSec;
 
     try {
       let faces: NormalizedLandmark[][];
-      if (preferImageMode || intTs <= this.lastVideoTimestampMs) {
+      if (preferImageMode || isMediaJump || intTs <= this.lastVideoTimestampMs) {
         const result = this.imageLandmarker.detect(video);
         faces = (result.faceLandmarks || []).map((face) =>
           face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
         );
+        if (faces.length === 0) {
+          const scratch = this.drawVideoToScratch(video, true);
+          if (scratch) {
+            const recovered = this.imageLandmarker.detect(scratch);
+            faces = (recovered.faceLandmarks || []).map((face) =>
+              face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
+            );
+          }
+        }
       } else {
         this.lastVideoTimestampMs = intTs;
         const result = this.videoLandmarker.detectForVideo(video, intTs);
@@ -230,9 +245,8 @@ class FaceLandmarkerService {
           face.map((lm) => ({ x: lm.x, y: lm.y, z: lm.z }))
         );
 
-        // Motion-blur / vibration recovery: if video tracker dropped a recently tracked face,
-        // run a contrast-assisted image-mode pass to re-acquire immediately.
-        if (faces.length === 0 && this.hadTrackedFaceRecently) {
+        // Motion-blur / extreme expression recovery: immediately re-acquire via contrast-assisted image mode
+        if (faces.length === 0) {
           const scratch = this.drawVideoToScratch(video, true);
           if (scratch) {
             const recovered = this.imageLandmarker.detect(scratch);
@@ -242,8 +256,6 @@ class FaceLandmarkerService {
           }
         }
       }
-
-      this.hadTrackedFaceRecently = faces.length > 0;
 
       if (videoCacheKey && faces.length > 0) {
         modelCache.setCachedFrameLandmarks(videoCacheKey, video.currentTime, faces);
@@ -299,7 +311,7 @@ class FaceLandmarkerService {
 
   public resetVideoTimestamp(): void {
     this.lastVideoTimestampMs = -1;
-    this.hadTrackedFaceRecently = false;
+    this.lastMediaTimeSec = -1;
   }
 }
 
