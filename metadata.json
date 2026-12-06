@@ -1,0 +1,6 @@
+{
+  "name": "चरित्र बदलो चेहरा नहीं",
+  "description": "Unlimited-duration local GPU video face swap studio with parallel frame processing, model caching, and temporal anti-flicker smoothing.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
